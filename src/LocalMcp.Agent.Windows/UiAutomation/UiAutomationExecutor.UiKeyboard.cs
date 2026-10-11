@@ -30,8 +30,8 @@ public sealed partial class UiAutomationExecutor
     private const ushort VkDown = 0x28;
     private const ushort VkInsert = 0x2D;
     private const ushort VkDelete = 0x2E;
+    private const ushort VkLeftWindows = 0x5B;
     private const ushort VkF1 = 0x70;
-    private const ushort VkF4 = 0x73;
     public async Task<CommandResult<UiPressKeyResult>> PressKeyAsync(
         string windowHandle,
         string keys,
@@ -173,7 +173,7 @@ public sealed partial class UiAutomationExecutor
             var sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeInput>());
             if (sent != (uint)inputs.Length)
             {
-                ReleaseModifierKeys(chord.Modifiers);
+                ReleaseChordKeys(chord);
                 return PressKeyFailure(commandId, ErrorCodes.UiKeyboardInputFailed, $"SendInput accepted {sent} of {inputs.Length} keyboard events.");
             }
             return new CommandResult<UiPressKeyResult>
@@ -392,14 +392,15 @@ public sealed partial class UiAutomationExecutor
             return false;
         }
         var tokens = keys.Split('+', StringSplitOptions.TrimEntries);
-        if (tokens.Length is < 1 or > 4 || tokens.Any(string.IsNullOrEmpty))
+        if (tokens.Length is < 1 or > 5 || tokens.Any(string.IsNullOrEmpty))
         {
-            error = "keys must be one key or a chord of up to four '+'-separated tokens.";
+            error = "keys must be one key or a chord of up to five '+'-separated tokens.";
             return false;
         }
         var hasControl = false;
         var hasShift = false;
         var hasAlt = false;
+        var hasWindows = false;
         ushort key = 0;
         string? keyName = null;
         foreach (var rawToken in tokens)
@@ -423,8 +424,9 @@ public sealed partial class UiAutomationExecutor
                 case "WIN":
                 case "WINDOWS":
                 case "META":
-                    error = "Windows-key shortcuts are not allowed.";
-                    return false;
+                    if (hasWindows) { error = "WIN may only appear once."; return false; }
+                    hasWindows = true;
+                    continue;
             }
             if (key != 0)
             {
@@ -437,25 +439,23 @@ public sealed partial class UiAutomationExecutor
                 return false;
             }
         }
+        if (key == 0 && hasWindows)
+        {
+            key = VkLeftWindows;
+            keyName = "WIN";
+            hasWindows = false;
+        }
         if (key == 0 || keyName is null)
         {
             error = "A key chord must contain one non-modifier key.";
             return false;
         }
-        if ((hasAlt && key == VkF4)
-            || (hasControl && hasAlt && key == VkDelete)
-            || (hasAlt && key is VkTab or VkEscape)
-            || (hasControl && key == VkEscape)
-            || (hasControl && hasShift && key == VkEscape))
-        {
-            error = "This shortcut is blocked because it can close, switch away from, or escape the target window.";
-            return false;
-        }
-        var modifiers = new List<ushort>(3);
-        var names = new List<string>(4);
+        var modifiers = new List<ushort>(4);
+        var names = new List<string>(5);
         if (hasControl) { modifiers.Add(VkControl); names.Add("CTRL"); }
         if (hasShift) { modifiers.Add(VkShift); names.Add("SHIFT"); }
         if (hasAlt) { modifiers.Add(VkMenu); names.Add("ALT"); }
+        if (hasWindows) { modifiers.Add(VkLeftWindows); names.Add("WIN"); }
         names.Add(keyName);
         chord = new ParsedKeyChord(modifiers.ToArray(), key, string.Join('+', names));
         return true;
@@ -556,15 +556,14 @@ public sealed partial class UiAutomationExecutor
         }
     };
     private static bool IsExtendedKey(ushort key) => key is
-        VkInsert or VkDelete or VkHome or VkEnd or VkPageUp or VkPageDown or VkLeft or VkUp or VkRight or VkDown;
+        VkInsert or VkDelete or VkHome or VkEnd or VkPageUp or VkPageDown or VkLeft or VkUp or VkRight or VkDown or VkLeftWindows;
     [SupportedOSPlatform("windows")]
-    private static void ReleaseModifierKeys(IReadOnlyList<ushort> modifiers)
+    private static void ReleaseChordKeys(ParsedKeyChord chord)
     {
-        if (modifiers.Count == 0)
-            return;
-        var releases = new NativeInput[modifiers.Count];
-        for (var index = 0; index < modifiers.Count; index++)
-            releases[index] = BuildVirtualKeyInput(modifiers[modifiers.Count - 1 - index], keyUp: true);
+        var releases = new NativeInput[chord.Modifiers.Length + 1];
+        releases[0] = BuildVirtualKeyInput(chord.Key, keyUp: true);
+        for (var index = 0; index < chord.Modifiers.Length; index++)
+            releases[index + 1] = BuildVirtualKeyInput(chord.Modifiers[chord.Modifiers.Length - 1 - index], keyUp: true);
         SendInput((uint)releases.Length, releases, Marshal.SizeOf<NativeInput>());
     }
     private static CommandResult<UiPressKeyResult> PressKeyFailure(Guid commandId, string code, string message) => new()

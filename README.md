@@ -149,7 +149,7 @@ Setup:
 4. Start the Gateway.
 5. When Chrome shows the remote debugging permission dialog, click **Allow**.
 
-After permission is allowed, AgentBridge keeps the same MCP session alive and reuses it for Chrome actions. It does not spawn `chrome-devtools-mcp` per tool call and does not reconnect per action. If the MCP process crashes or disconnects, AgentBridge restarts it on the next Chrome tool call; Chrome may ask for permission again.
+After permission is allowed, AgentBridge owns one persistent Chrome CDP connection shared by `chrome-devtools.*` and `chrome_target_*` tools. The Chrome DevTools MCP process connects through a private loopback relay instead of opening a second Chrome connection. Switching tools, canceling a request, or restarting that MCP process preserves the approved browser connection. AgentBridge does not spawn `chrome-devtools-mcp` per tool call or reconnect per action. Restarting Chrome or the Gateway, or losing the browser connection, can still require a new Allow because Chrome grants consent per connection.
 
 Health check:
 
@@ -215,8 +215,10 @@ Do not expose an ADB port directly to the public Internet. Wireless ADB should s
 Run the WPF control center:
 
 ```powershell
-dotnet run --project .\src\AgentBridge.Desktop -c Release
+.\run-desktop.bat
 ```
+
+The launcher builds the full solution before starting Desktop, keeping the Gateway, Windows Agent, and shared contracts in sync. Exit the running Desktop app from its system tray before rebuilding. Building only the Desktop project can leave its managed services on older binaries that do not support newly exposed tools.
 
 On startup, the Desktop app creates a stable machine identity, discovers or starts the local Gateway and Windows Agent, and probes their real health every three seconds. The **Overview** screen shows service state, process ownership, device ID, loopback endpoint, last check time, and log location. It also provides **Refresh**, **Open logs**, and **Restart services** actions.
 
@@ -402,6 +404,8 @@ A reliable desktop workflow usually follows this order:
 6. Verify the result through UI state, text, a screenshot, or process/window status.
 
 For long text entry, the practical path is often `clipboard_set` followed by a guarded `ui_hotkey` using `CTRL+V`.
+
+`ui_hotkey` and `ui_press_key` accept the Windows key (`WIN`, `WINDOWS`, or `META`) alone or in a shortcut, along with system shortcuts such as `CTRL+ESC`, `ALT+TAB`, and `ALT+F4`. These shortcuts may change the foreground window or close it; obtain the current window handle before the next action. The target must be foreground when the key events are sent.
 
 ## Security model
 

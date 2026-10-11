@@ -28,7 +28,7 @@
     const scrollable = Math.max(document.documentElement.scrollHeight - window.innerHeight, 1);
     const amount = Math.min(Math.max(window.scrollY / scrollable, 0), 1);
     document.documentElement.style.setProperty('--scroll-progress', amount.toFixed(4));
-    header?.classList.toggle('scrolled', window.scrollY > 12);
+    header?.classList.toggle('scrolled', window.scrollY > 36);
     scrollTicking = false;
   };
 
@@ -62,16 +62,47 @@
   window.addEventListener('scroll', requestScrollUpdate, { passive: true });
   window.addEventListener('resize', requestScrollUpdate, { passive: true });
 
-  menuButton?.addEventListener('click', () => {
+  const drawerBackdrop = document.querySelector('.nav-drawer-backdrop');
+  const drawerClose = document.querySelector('.drawer-close');
+
+  const setMenuState = (isOpen) => {
+    menuButton?.setAttribute('aria-expanded', String(isOpen));
+    nav?.classList.toggle('open', isOpen);
+    drawerBackdrop?.classList.toggle('active', isOpen);
+    document.body.classList.toggle('menu-locked', isOpen);
+  };
+
+  menuButton?.addEventListener('click', (e) => {
+    e.stopPropagation();
     const open = menuButton.getAttribute('aria-expanded') === 'true';
-    menuButton.setAttribute('aria-expanded', String(!open));
-    nav?.classList.toggle('open', !open);
+    setMenuState(!open);
+  });
+
+  drawerClose?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    setMenuState(false);
+  });
+
+  drawerBackdrop?.addEventListener('click', () => setMenuState(false));
+
+  // Click outside drawer to close
+  document.addEventListener('click', (e) => {
+    const isMenuOpen = menuButton?.getAttribute('aria-expanded') === 'true';
+    if (!isMenuOpen) return;
+    if (nav && !nav.contains(e.target) && menuButton && !menuButton.contains(e.target)) {
+      setMenuState(false);
+    }
+  });
+
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      setMenuState(false);
+    }
   });
 
   nav?.querySelectorAll('a').forEach((link) => {
     link.addEventListener('click', () => {
-      nav.classList.remove('open');
-      menuButton?.setAttribute('aria-expanded', 'false');
+      setMenuState(false);
     });
   });
 

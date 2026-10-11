@@ -10,6 +10,7 @@ public sealed class ExternalMcpServerSession : IAsyncDisposable
     private readonly ExternalMcpServerOptions _options;
     private readonly ILoggerFactory _loggerFactory;
     private readonly ILogger _logger;
+    private readonly ChromeCdpRelay? _chromeRelay;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private McpClient? _client;
     private IReadOnlyList<Tool>? _cachedTools;
@@ -21,13 +22,15 @@ public sealed class ExternalMcpServerSession : IAsyncDisposable
         string name,
         ExternalMcpServerOptions options,
         int failureCooldownSeconds,
-        ILoggerFactory loggerFactory)
+        ILoggerFactory loggerFactory,
+        ChromeCdpRelay? chromeRelay = null)
     {
         Name = name;
         _options = options;
         FailureCooldownSeconds = Math.Max(1, failureCooldownSeconds);
         _loggerFactory = loggerFactory;
         _logger = loggerFactory.CreateLogger<ExternalMcpServerSession>();
+        _chromeRelay = chromeRelay;
     }
 
     public string Name { get; }
@@ -203,26 +206,39 @@ public sealed class ExternalMcpServerSession : IAsyncDisposable
             ValidateConfiguration();
 
             using var timeout = CreateTimeout(_options.InitializeTimeoutSeconds, cancellationToken);
+            var arguments = string.Equals(Name, "chrome-devtools", StringComparison.OrdinalIgnoreCase) && _chromeRelay is not null
+                ? await _chromeRelay.PrepareArgumentsAsync(_options.Args, timeout.Token)
+                : _options.Args;
             var transport = new StdioClientTransport(
                 new StdioClientTransportOptions
                 {
                     Name = Name,
                     Command = _options.Command,
-                    Arguments = _options.Args,
+                    Arguments = arguments.ToList(),
                     WorkingDirectory = _options.WorkingDirectory,
                     StandardErrorLines = line => _logger.LogInformation("{ServerName} stderr: {Line}", Name, RedactLine(line))
                 },
                 _loggerFactory);
 
             _logger.LogInformation(
-                "Starting external MCP server {ServerName}: {Command} {Args}. Chrome may ask permission after a reconnect.",
+                "Starting external MCP server {ServerName}: {Command} {Args}.",
                 Name,
                 _options.Command,
-                string.Join(" ", _options.Args));
+                string.Join(" ", arguments));
 
-            _client = await McpClient.CreateAsync(transport, loggerFactory: _loggerFactory, cancellationToken: timeout.Token);
-            var tools = await _client.ListToolsAsync(cancellationToken: timeout.Token);
-            _cachedTools = tools.Select(tool => tool.ProtocolTool).ToArray();
+            McpClient? client = null;
+            try
+            {
+                client = await McpClient.CreateAsync(transport, loggerFactory: _loggerFactory, cancellationToken: timeout.Token);
+                var tools = await client.ListToolsAsync(cancellationToken: timeout.Token);
+                _cachedTools = tools.Select(tool => tool.ProtocolTool).ToArray();
+                _client = client;
+            }
+            catch
+            {
+                if (client is not null) await client.DisposeAsync();
+                throw;
+            }
 
             _logger.LogInformation("External MCP server {ServerName} initialized with {ToolCount} tools", Name, _cachedTools.Count);
         }

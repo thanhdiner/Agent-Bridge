@@ -28,6 +28,7 @@ public static class DependencyInjection
         services.AddSingleton<ICommandDispatcher, SignalRCommandDispatcher>();
         services.AddSingleton<IExternalMcpRouter, ExternalMcpRouter>();
         services.AddSingleton<ChromeCdpClient>();
+        services.AddSingleton<ChromeCdpRelay>();
         services.AddSingleton<ExternalMcpCatalogCache>();
         services.AddSingleton<ToolVisibilityStore>();
         services.AddSingleton<LocalToolPrimitiveCache>();

@@ -584,7 +584,7 @@ public sealed partial class UiAutomationExecutor
         if (sent == inputs.Length)
             return null;
 
-        ReleaseModifierKeys(chord.Modifiers);
+        ReleaseChordKeys(chord);
         return new CommandError(ErrorCodes.UiScrollFailed, "Windows did not accept the complete keyboard scroll input.");
     }
 

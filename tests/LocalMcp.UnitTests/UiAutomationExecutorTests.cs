@@ -116,6 +116,10 @@ public sealed class UiAutomationExecutorTests
     [InlineData("Shift+F12", "SHIFT+F12", 1)]
     [InlineData("Alt+Left", "ALT+LEFT", 1)]
     [InlineData("Enter", "ENTER", 0)]
+    [InlineData("Win+R", "WIN+R", 1)]
+    [InlineData("Alt+F4", "ALT+F4", 1)]
+    [InlineData("Ctrl+Alt+Delete", "CTRL+ALT+DELETE", 2)]
+    [InlineData("Alt+Tab", "ALT+TAB", 1)]
     public void TryParseKeyChord_AllowedValues_AreNormalized(
         string value,
         string expected,
@@ -133,14 +137,10 @@ public sealed class UiAutomationExecutorTests
     }
 
     [Theory]
-    [InlineData("Win+R")]
-    [InlineData("Alt+F4")]
-    [InlineData("Ctrl+Alt+Delete")]
-    [InlineData("Alt+Tab")]
     [InlineData("Ctrl+Shift")]
     [InlineData("Ctrl+F+S")]
     [InlineData("VolumeUp")]
-    public void TryParseKeyChord_BlockedOrUnsupportedValues_Fail(string value)
+    public void TryParseKeyChord_UnsupportedValues_Fail(string value)
     {
         var success = UiAutomationExecutor.TryParseKeyChord(
             value,
