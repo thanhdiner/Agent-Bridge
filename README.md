@@ -3,7 +3,7 @@
 </h1>
 
 <p align="center">
-  <a href="#quick-start"><img src="docs/assets/quick-start.svg" alt="Quick Start"></a>
+  <a href="#agentbridge-rust-for-windows"><img src="docs/assets/quick-start.svg" alt="Install AgentBridge Rust"></a>
   <a href="#current-user-windows-package"><img src="docs/assets/build-installer.svg" alt="Build the Windows installer"></a>
   <a href="#architecture"><img src="docs/assets/architecture.svg" alt="Architecture"></a>
 </p>
@@ -16,7 +16,16 @@ A Windows-first MCP bridge that lets AI agents inspect, control, and automate a 
 
 ## AgentBridge Rust for Windows
 
-[Download the Windows x64 installer](https://github.com/thanhdiner/Agent-Bridge/releases/latest/download/AgentBridge-Rust-Setup-win-x64.exe) or see [the Rust edition guide](README-Rust.md).
+**[Download AgentBridge Rust for Windows x64](https://github.com/thanhdiner/Agent-Bridge/releases/latest/download/AgentBridge-Rust-Setup-win-x64.exe)** · [Release notes](https://github.com/thanhdiner/Agent-Bridge/releases/latest)
+
+1. Run the setup on Windows 10 version 2004 or later, or Windows 11 on x64.
+2. Open **AgentBridge Rust** from Start. Setup offers optional startup when you sign in to Windows.
+3. Choose how you want to connect.
+   - **ChatGPT web** uses a Shared Gateway. [Install the connector and pair this Windows PC](README-Rust.md#connect-chatgpt-and-pair-a-windows-device).
+   - **Codex or another local MCP client** can [connect directly to the installed app](README-Rust.md#one-time-mcp-setup).
+   - **Hosting your own Shared Gateway** requires a public HTTPS address and OAuth. [Configure a host and endpoint](README-Rust.md#shared-gateway-in-rust).
+
+See the [complete Rust setup guide](README-Rust.md#install-on-windows) for dependencies, drive access, and troubleshooting. The [original .NET setup](#quick-start) is further down this page.
 
 ## Why AgentBridge exists
 

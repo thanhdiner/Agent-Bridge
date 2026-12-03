@@ -1,29 +1,61 @@
 # AgentBridge Rust
 
-[Download AgentBridge Rust for Windows x64](https://github.com/thanhdiner/Agent-Bridge/releases/latest/download/AgentBridge-Rust-Setup-win-x64.exe)
+A native Windows control center, Windows Agent, Shared Gateway, and local MCP server in one executable.
 
-Run the setup to install the native app for your Windows account. Open **AgentBridge Rust** from Start. For ChatGPT, connect to an existing Shared Gateway and follow the pairing steps below. To build the installer locally, run `.\packaging\build-rust.ps1` with Rust and Inno Setup 6 installed.
+## Install on Windows
 
-A native Windows edition of AgentBridge with one executable. It can execute native Windows tools over stdio, aggregate the full catalog of an existing AgentBridge Gateway, or register as a Windows agent over SignalR.
+1. Download [AgentBridge-Rust-Setup-win-x64.exe](https://github.com/thanhdiner/Agent-Bridge/releases/latest/download/AgentBridge-Rust-Setup-win-x64.exe) for Windows 10 version 2004 or later, or Windows 11 on x64.
+2. Run setup. It installs for the current Windows user in `%LOCALAPPDATA%\AgentBridge-Rust\App`. `Start AgentBridge Rust when I sign in to Windows` is optional.
+3. Open **AgentBridge Rust** from Start. To remove it later, use **Settings → Apps → Installed apps**. Pairing and configuration data live in `%LOCALAPPDATA%\AgentBridge-Rust`.
 
-## Build
+The installer works without a Rust SDK or .NET runtime. PowerShell tools require [PowerShell 7 for Windows](https://learn.microsoft.com/en-us/powershell/scripting/install/install-powershell-on-windows). External providers are enabled individually and can [require their own runtimes or credentials](#external-providers-in-rust-cục-bộ). The current setup executable is unsigned. Its SHA-256 is available with the asset on the [release page](https://github.com/thanhdiner/Agent-Bridge/releases/latest).
 
-After installing Rust with the MSVC toolchain and the Visual Studio C++ Build Tools, run the build and version commands.
+| Where you want to use AgentBridge | Setup |
+|---|---|
+| ChatGPT on the web | [Connect and pair a Windows device](#connect-chatgpt-and-pair-a-windows-device) |
+| Codex or another MCP client on the same Windows PC | [Set up local MCP](#one-time-mcp-setup) |
+| Your own HTTPS endpoint for ChatGPT | [Host a Shared Gateway](#shared-gateway-in-rust) |
+
+## Connect ChatGPT and pair a Windows device
+
+Get the HTTPS address of a running Shared Gateway from its operator. The example uses `https://bridge.example.com`. You can use the same Gateway for multiple Windows devices. Keep the Gateway and public HTTPS endpoint running while you use ChatGPT.
+
+### Connect the ChatGPT account
+
+- If your workspace offers **AgentBridge Shared**, install it and complete its OAuth sign-in.
+- To register your own connector, open **Plugins → + → Add custom MCP server** in ChatGPT, enter `https://bridge.example.com/mcp`, and choose **OAuth**. Use the OAuth client configuration provided by the Gateway operator. The operator registers any callback required for that connection. Connector creation and sharing depend on your account and workspace permissions. See the [ChatGPT custom MCP setup guide](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt).
+
+The OAuth account determines which paired devices you see. A new ChatGPT account can use the existing pairings when it connects using the same OAuth identity.
+
+### Pair the Windows computer
+
+1. Open PowerShell and run the following. Use the Gateway's base HTTPS address and the path to your installed executable.
+
+   ~~~powershell
+   $agentbridge = Join-Path $env:LOCALAPPDATA 'AgentBridge-Rust\App\agentbridge.exe'
+   & $agentbridge pair --gateway-url 'https://bridge.example.com'
+   ~~~
+
+2. In ChatGPT Work, select the AgentBridge plugin and ask it to pair the machine with the code displayed in PowerShell. The plugin calls `device_pair` and returns a confirmation code. Enter that confirmation code in the same PowerShell window.
+3. Open **AgentBridge Rust** from Start. If setup already left it running, choose **Thoát** from its tray menu and reopen it so it loads the new pairing. The app starts the Windows Agent and keeps it running in the tray.
+4. Ask ChatGPT to list the paired computers with `device_list`. When your computer is online, try listing a fixed drive such as `D:\`. Shared accepts absolute paths on saved fixed drives without setting up workspace aliases.
+
+For window, screen, or keyboard tools, enable **Cho phép điều khiển desktop** in **Công cụ → Rust cục bộ**, save with **Lưu và sao chép MCP**, then restart the Windows Agent. Windows permissions and the OAuth scopes govern which operations the connected account can perform.
+
+## Build from source
+
+Install Rust with the MSVC toolchain and the Visual Studio C++ Build Tools. Run a development build and launch the app from the repository.
 
 ~~~powershell
-cargo build --release --locked
-.\target\release\agentbridge.exe --version
+cargo build --locked
+.\target\debug\agentbridge.exe gui
 ~~~
 
-Run the Release executable directly on Windows. Windows provides the desktop and TLS APIs used by the executable.
+To build the Windows x64 setup, install Inno Setup 6 and run `.\packaging\build-rust.ps1`. The file is written to `artifacts\inno-rust\AgentBridge-Rust-Setup-win-x64.exe`.
 
 ## Windows interface
 
-Open the native Windows window by running the executable from an interactive console or by passing *gui*.
-
-~~~powershell
-.\target\release\agentbridge.exe gui
-~~~
+Open the native Windows window from the Start menu or by running `agentbridge.exe gui`.
 
 The control center has five pages.
 
@@ -43,17 +75,27 @@ The GUI can show the Gateway management catalog even when the MCP endpoints requ
 
 ## One-time MCP setup
 
-In **Công cụ**, choose **Gateway** or **Rust cục bộ**, then select **Lưu và sao chép MCP**. Paste the copied entry into your MCP client once. It runs *agentbridge.exe mcp*, which reloads the saved profile on each new client session.
+1. In **Công cụ**, choose **Rust cục bộ** to run native tools on this Windows PC. Choose **Gateway** if your local client should forward to an existing AgentBridge Gateway.
+2. Select **Lưu và sao chép MCP**. Paste the copied entry into a client that accepts `mcpServers` JSON. The client launches `agentbridge.exe mcp`, which reloads the profile for every new session.
+3. Reconnect the client and try `workspace_list` or `window_list` to verify the connection. The latter requires desktop access.
 
 The profile stores the mode, Gateway address, desktop access choice, and workspaces in the same file, normally *%LOCALAPPDATA%/AgentBridge-Rust/config.json*. Change the settings from the GUI and restart the client connection to pick them up. A custom configuration file keeps its *--config* argument in the generated entry.
 
 For **Rust cục bộ**, add a workspace on the **Ổ đĩa** page and select **Cho phép điều khiển desktop** only if you want the Windows tools. For **Gateway**, keep using the Gateway's configured authentication. Provide the OAuth access token to the MCP client process if required.
 
+For Codex CLI, register the installed executable with the saved profile.
+
+~~~powershell
+$agentbridge = Join-Path $env:LOCALAPPDATA 'AgentBridge-Rust\App\agentbridge.exe'
+codex mcp add agentbridge-rust -- $agentbridge mcp
+codex mcp list
+~~~
+
 ## External providers in Rust cục bộ
 
 Open **Công cụ**, choose **Rust cục bộ**, select a **Provider MCP**, and click **Bật**. The control center discovers its catalog and groups the tools under the provider name. **Dò công cụ** retries discovery for the selected provider. Use **Lưu và sao chép MCP** to save the local mode and reconnect the MCP client after changing which providers are enabled. Each local MCP connection starts its enabled providers over stdio and reuses their processes for calls.
 
-The built-in presets are `chrome-devtools`, `playwright`, `puppeteer`, `filesystem`, `git-mcp`, `github-mcp`, `context7`, `memory`, `sequential-thinking`, and `fetch-mcp`. Providers are opt-in. The npm presets use Node.js with npm on PATH and install their pinned packages under *%LOCALAPPDATA%/AgentBridge-Rust/external-mcp/packages*. The Python presets use `uvx` on PATH, and `git-mcp` also uses Git. Allow time for the first discovery to finish downloading packages. Browser providers may also require a browser installation or browser approval. Set `GITHUB_PERSONAL_ACCESS_TOKEN` or `CONTEXT7_API_KEY` in the MCP client process when using the corresponding service.
+The built-in presets are `chrome-devtools`, `playwright`, `puppeteer`, `filesystem`, `git-mcp`, `github-mcp`, `context7`, `memory`, `sequential-thinking`, and `fetch-mcp`. Providers are opt-in. The npm presets use [Node.js with npm](https://nodejs.org/en/download) on PATH and install their pinned packages under *%LOCALAPPDATA%/AgentBridge-Rust/external-mcp/packages*. The Python presets use [`uvx` from uv](https://docs.astral.sh/uv/getting-started/installation/) on PATH, and `git-mcp` also uses [Git for Windows](https://git-scm.com/install/windows). Allow time for the first discovery to finish downloading packages. Browser providers may also require a browser installation or browser approval. Set `GITHUB_PERSONAL_ACCESS_TOKEN` or `CONTEXT7_API_KEY` in the MCP client process when using the corresponding service.
 
 For a portable Node.js runtime, put `node.exe` and its bundled `node_modules/npm` directory under *%LOCALAPPDATA%/AgentBridge-Rust/external-mcp/runtime/node*. AgentBridge uses that runtime before searching PATH. The filesystem preset needs Node.js 22.12 or a newer LTS release.
 
@@ -67,14 +109,14 @@ Configure your MCP client to launch the executable. The example grants read acce
 {
   "mcpServers": {
     "agentbridge-rust": {
-      "command": "F:\\All Project\\_Đang build\\AgentBridge-Rust\\target\\release\\agentbridge.exe",
+      "command": "C:\\Users\\YOUR_NAME\\AppData\\Local\\AgentBridge-Rust\\App\\agentbridge.exe",
       "args": ["stdio", "--root", "C:\\AgentBridgeWorkspace", "--desktop"]
     }
   }
 }
 ~~~
 
-Create the workspace directory first. Use an absolute path to an existing directory. Replace the root flag with *--write-root* to also enable creates, writes, and patches. For multiple workspaces, copy [agentbridge.example.json](agentbridge.example.json) to *agentbridge.local.json*, set each *path* and *writable* value, and pass *--config* with the full path to that file. Use a workspace-relative file path when a single workspace is configured. With multiple workspaces, use *workspace_resolve* to obtain an absolute path.
+Replace `YOUR_NAME` with the Windows profile folder and create the workspace directory first. Use an absolute path to an existing directory. Replace the root flag with *--write-root* to also enable creates, writes, and patches. For multiple workspaces, copy [agentbridge.example.json](agentbridge.example.json) to *agentbridge.local.json*, set each *path* and *writable* value, and pass *--config* with the full path to that file. Use a workspace-relative file path when a single workspace is configured. With multiple workspaces, use *workspace_resolve* to obtain an absolute path.
 
 The MCP client owns the stdio process. It sends requests on standard input and receives protocol messages on standard output. The desktop tools require an interactive Windows session and explicit opt-in with *--desktop* or *"desktop": true*.
 
@@ -94,7 +136,7 @@ Configure the MCP client with the following executable and arguments.
 {
   "mcpServers": {
     "agentbridge-rust": {
-      "command": "F:\\All Project\\_Đang build\\AgentBridge-Rust\\target\\release\\agentbridge.exe",
+      "command": "C:\\Users\\YOUR_NAME\\AppData\\Local\\AgentBridge-Rust\\App\\agentbridge.exe",
       "args": ["compat", "--gateway-url", "http://127.0.0.1:5227"]
     }
   }
@@ -107,24 +149,42 @@ The Gateway and the devices it routes to provide execution in *compat* mode. Kee
 
 ## Shared Gateway in Rust
 
-The Rust executable can serve the ChatGPT connector, pair Windows devices, and route calls to Rust Windows Agents. Pairing data defaults to `%LOCALAPPDATA%\AgentBridge-Rust`. When upgrading from a build that used `%LOCALAPPDATA%\AgentBridge`, close the desktop, Gateway, and Windows Agent before moving `SharedGateway\devices.json` on the Gateway host and `shared-gateway.dat` on each paired Windows account to the corresponding paths under `AgentBridge-Rust`. Keep the profile under the same Windows account and keep any existing destination files.
+The Rust executable can serve the ChatGPT connector, pair Windows devices, and route calls to Rust Windows Agents. To host it, use a Windows host that stays online, a public HTTPS address, and an OAuth provider such as Auth0.
 
-Start the Gateway from a PowerShell session. Replace the example public address and Auth0 issuer with the ones registered for the connector.
+1. Register an OAuth API with the public `/mcp` URL as the audience. Configure the provider to issue RS256 access tokens and grant `files:read`, `files:write`, and `dev:execute` as needed. `dev:execute` is required for pairing and development or desktop tools.
+2. Run the Gateway from PowerShell. Use the public origin, canonical OAuth issuer, and API audience for your own deployment.
 
-~~~powershell
-$env:Security__PublicBaseUrl = 'https://bridge.example.com'
-$env:Security__OAuth__Authority = 'https://example.us.auth0.com/'
-$env:Security__OAuth__Audience = 'https://bridge.example.com/mcp'
-.\target\debug\agentbridge.exe shared-server
-~~~
+   ~~~powershell
+   $agentbridge = Join-Path $env:LOCALAPPDATA 'AgentBridge-Rust\App\agentbridge.exe'
+   $env:Security__PublicBaseUrl = 'https://bridge.example.com'
+   $env:Security__OAuth__Authority = 'https://example.us.auth0.com/'
+   $env:Security__OAuth__Audience = 'https://bridge.example.com/mcp'
+   & $agentbridge shared-server
+   ~~~
 
-The listener defaults to `127.0.0.1:5230`. Set `AGENTBRIDGE_SHARED_LISTEN` to use a different loopback port or `SharedGateway__DeviceStorePath` to use a different device store file. Forward HTTPS and WebSocket traffic from the public address to this listener and keep the connector pointed to `/mcp`.
+3. Forward HTTPS traffic from the public host to `127.0.0.1:5230` using a reverse proxy or a tunnel. Preserve the `Authorization` header and forward WebSocket upgrades for `/hubs/agent`. Check that `/healthz` returns `ok` through the public address. An unauthenticated request to `/mcp` should receive an OAuth challenge.
+4. Register the ChatGPT connector at `https://bridge.example.com/mcp`, finish sign-in, and [pair the first device](#pair-the-windows-computer). If you use a registered OAuth client, configure its token authentication method to match the provider and add the callback shown by ChatGPT to the provider's allowlist. See the [OpenAI OAuth setup guide](https://developers.openai.com/plugins/build/auth).
 
-On a new Windows computer, run `agentbridge.exe pair --gateway-url https://bridge.example.com`. Use the connected AgentBridge Shared connector to claim the pairing code and enter the confirmation code at the prompt. When the app opens with a matching saved pairing profile, it starts the Rust Windows Agent automatically. Use absolute paths on its fixed drives for file reads, writes and PowerShell working directories. Shared applies the signed-in account's scopes and runs operations with the Windows account's permissions.
+Set `AGENTBRIDGE_SHARED_LISTEN` to use a different loopback address or `SharedGateway__DeviceStorePath` to use a different absolute device store path. The default is `%LOCALAPPDATA%\AgentBridge-Rust\SharedGateway\devices.json`. Use a persistent directory accessible to the Gateway account.
+
+When upgrading from a build that used `%LOCALAPPDATA%\AgentBridge`, stop the desktop, Gateway, and Windows Agent before moving `SharedGateway\devices.json` on the host and `shared-gateway.dat` on each paired Windows account into their corresponding paths under `AgentBridge-Rust`. Keep each pairing profile under the same Windows account. Preserve any data at the destination.
 
 Shared publishes the native Rust tools listed below plus the five device management tools. The Windows Agent also reports tools explicitly shared from the providers enabled in `externalMcp.enabled`. Shared discovers external tools from the signed-in account's paired Windows devices and requires `dev:execute` to list or call them. Use `deviceId` to select the target or `device_set_default` to save a default. The default device supplies the catalog when online.
 
 Set `gateway.externalToolAllowlist` to the full names of the external tools to share from that computer, such as `memory.search_nodes`. It defaults to an empty list for stdio-only provider access. Restart the Windows Agent after changing provider settings, then refresh the connector's tool list. Provider processes run on the paired Windows device with that Windows user's permissions and credentials. Provision credentials on each device that uses the corresponding service.
+
+## Troubleshooting setup
+
+| Symptom | Check |
+|---|---|
+| `NO_ACTIVE_DEVICE` | Start AgentBridge Rust on the paired PC, confirm the Gateway is reachable, and check `device_list` while signed in to the expected OAuth account. |
+| Pairing code expired | Run the pairing command again and use the newly displayed code. |
+| Connector cannot sign in | Confirm `/mcp` is on the public HTTPS address. Check the OAuth issuer, API audience, callback URL, and account permissions. |
+| A fixed drive has changed | On the target PC, go to **Ổ đĩa → Tải lại**. Use an absolute path such as `D:\Projects`. |
+| PowerShell tools fail | Confirm PowerShell 7 is available as `pwsh.exe` and AgentBridge is running as a regular Windows user. |
+| An external tool is missing | Enable its provider, install its dependencies, refresh the catalog, and check `gateway.externalToolAllowlist` when using Shared. |
+
+The Rust Windows Agent writes diagnostics under `%LOCALAPPDATA%\AgentBridge-Rust\logs`. In the control center, open **Tiến trình → Mở log Rust**.
 
 ## Rust worker with the .NET Gateway
 
