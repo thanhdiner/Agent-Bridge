@@ -1,0 +1,22 @@
+{
+  "desktop": false,
+  "externalMcp": {
+    "enabled": [],
+    "servers": {}
+  },
+  "workspaces": [
+    {
+      "alias": "main",
+      "path": "C:\\AgentBridgeWorkspace",
+      "writable": false,
+      "description": "Workspace for AgentBridge Rust"
+    }
+  ],
+  "gateway": {
+    "url": "http://127.0.0.1:5227",
+    "deviceId": "agentbridge-rust-local",
+    "displayName": "AgentBridge Rust",
+    "tokenEnvironmentVariable": "LOCALMCP_AGENT_TOKEN",
+    "externalToolAllowlist": []
+  }
+}

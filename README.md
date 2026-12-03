@@ -14,6 +14,10 @@ A Windows-first MCP bridge that lets AI agents inspect, control, and automate a 
 >
 > The repository is named AgentBridge, while the current .NET projects and namespaces still use the internal `LocalMcp.*` name.
 
+## AgentBridge Rust for Windows
+
+[Download the Windows x64 installer](https://github.com/thanhdiner/Agent-Bridge/releases/latest/download/AgentBridge-Rust-Setup-win-x64.exe) or see [the Rust edition guide](README-Rust.md).
+
 ## Why AgentBridge exists
 
 Browser automation is not enough when an agent must work with Notepad, terminals, media players, desktop IDEs, native dialogs, or applications that expose incomplete accessibility data.

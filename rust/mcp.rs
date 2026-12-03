@@ -1,0 +1,125 @@
+use std::sync::Arc;
+
+use anyhow::{Result, bail};
+use rmcp::{
+    ErrorData, ServerHandler, ServiceExt,
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+        ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+        ToolAnnotations,
+    },
+    service::{RequestContext, RoleServer},
+    transport::stdio,
+};
+use serde_json::{Value, json};
+
+use crate::{
+    external,
+    tools::{Agent, TOOLS},
+};
+
+struct Bridge {
+    agent: Arc<Agent>,
+    external: Arc<external::Host>,
+}
+
+impl ServerHandler for Bridge {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
+            Implementation::new("AgentBridge Rust", env!("CARGO_PKG_VERSION")),
+        )
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        let mut tools: Vec<_> = TOOLS
+            .iter()
+            .filter(|tool| self.agent.desktop || !tool.access.desktop())
+            .map(|tool| {
+                Tool::new(tool.name, tool.description, tool.schema()).with_annotations(
+                    ToolAnnotations::new()
+                        .read_only(tool.access.read_only())
+                        .destructive(!tool.access.read_only())
+                        .open_world(tool.open_world()),
+                )
+            })
+            .collect();
+        let catalogs = tokio::select! {
+            _ = context.ct.cancelled() => {
+                return Err(ErrorData::internal_error("MCP client cancelled tool discovery", None));
+            }
+            catalogs = self.external.catalogs() => catalogs,
+        };
+        for catalog in catalogs {
+            if let Some(error) = catalog.error {
+                eprintln!("AgentBridge external {}: {error}", catalog.provider);
+            }
+            tools.extend(catalog.tools);
+        }
+        Ok(ListToolsResult::with_all_items(tools))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let Some(tool) = TOOLS.iter().find(|tool| {
+            tool.name == request.name && (self.agent.desktop || !tool.access.desktop())
+        }) else {
+            return tokio::select! {
+                _ = context.ct.cancelled() => Ok(cancelled()),
+                result = self.external.call(request) => result,
+            };
+        };
+        let mut args = request.arguments.unwrap_or_default();
+        if let Err(error) = tool.validate_local(&args) {
+            return Ok(CallToolResult::structured_error(json!(error)).into());
+        }
+        if tool.name == "screen_double_click" {
+            args.insert("clickCount".into(), json!(2));
+        }
+        if tool.name == "screen_right_click" {
+            args.insert("button".into(), json!("right"));
+        }
+        let outcome = tokio::select! {
+            _ = context.ct.cancelled() => return Ok(cancelled()),
+            outcome = self.agent.execute(tool, Value::Object(args)) => outcome,
+        };
+        match outcome {
+            Ok(mut data) => {
+                let image = data
+                    .as_object_mut()
+                    .and_then(|object| object.remove("pngBase64"));
+                let mut result = CallToolResult::structured(data);
+                if let Some(Value::String(png)) = image {
+                    result.content.push(ContentBlock::image(png, "image/png"));
+                }
+                Ok(result.into())
+            }
+            Err(error) => Ok(CallToolResult::structured_error(json!(error)).into()),
+        }
+    }
+}
+
+fn cancelled() -> CallToolResponse {
+    CallToolResult::structured_error(json!({
+        "code":"COMMAND_CANCELLED","message":"MCP client cancelled the call"
+    }))
+    .into()
+}
+
+pub async fn run(agent: Arc<Agent>, external: Arc<external::Host>) -> Result<()> {
+    serve(Bridge { agent, external }).await
+}
+
+pub async fn serve(server: impl ServerHandler) -> Result<()> {
+    let reason = server.serve(stdio()).await?.waiting().await?;
+    if matches!(reason, rmcp::service::QuitReason::JoinError(_)) {
+        bail!("AgentBridge MCP service stopped unexpectedly: {reason:?}");
+    }
+    Ok(())
+}
