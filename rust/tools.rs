@@ -1,0 +1,1524 @@
+use std::{collections::BTreeSet, sync::Arc};
+
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Map, Value, json};
+
+use crate::{
+    apps, chrome, chrome_workflows, desktop, external, files::Workspaces, git, powershell,
+    process_supervisor, project, uia,
+};
+
+pub type ToolResult<T = Value> = Result<T, ToolError>;
+
+#[derive(Debug, Serialize)]
+pub struct ToolError {
+    code: &'static str,
+    message: String,
+}
+
+impl ToolError {
+    pub fn code(&self) -> &'static str {
+        self.code
+    }
+
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn invalid(message: impl Into<String>) -> Self {
+        Self::new("INVALID_REQUEST", message)
+    }
+
+    pub fn io(error: std::io::Error) -> Self {
+        use std::io::ErrorKind;
+        let code = match error.kind() {
+            ErrorKind::NotFound => "FILE_NOT_FOUND",
+            ErrorKind::PermissionDenied => "ACCESS_DENIED",
+            ErrorKind::AlreadyExists => "FILE_ALREADY_EXISTS",
+            _ => "INTERNAL_ERROR",
+        };
+        Self::new(code, error.to_string())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Read,
+    Write,
+    DesktopRead,
+    DesktopWrite,
+    DevRead,
+    DevWrite,
+}
+
+impl Access {
+    pub fn desktop(self) -> bool {
+        matches!(self, Self::DesktopRead | Self::DesktopWrite)
+    }
+
+    pub fn read_only(self) -> bool {
+        matches!(self, Self::Read | Self::DesktopRead | Self::DevRead)
+    }
+}
+
+pub struct Tool {
+    pub name: &'static str,
+    pub command: &'static str,
+    pub description: &'static str,
+    pub access: Access,
+    properties: &'static str,
+}
+
+impl Tool {
+    pub fn open_world(&self) -> bool {
+        matches!(
+            self.name,
+            "powershell_exec"
+                | "powershell_start"
+                | "powershell_exec_visible"
+                | "git_push"
+                | "chrome_targets_list"
+                | "chrome_target_snapshot"
+                | "chrome_target_evaluate"
+                | "browser_extension_inspect"
+                | "dom_event_trace"
+                | "extension_dev_workflow"
+                | "project_verify"
+                | "dev_session_run"
+                | "visual_regression_compare"
+        )
+    }
+
+    pub fn schema(&self) -> Map<String, Value> {
+        let edits = || {
+            json!({"type":"array","minItems":1,"maxItems":50,"items":{
+                "type":"object","required":["oldText","newText"],
+                "properties":{"oldText":{"type":"string"},"newText":{"type":"string"},"replaceAll":{"type":"boolean"}},
+                "additionalProperties":false
+            }})
+        };
+        let mut properties = Map::new();
+        let mut required = Vec::new();
+        for token in self.properties.split_ascii_whitespace() {
+            let (name, property_type) = token.split_once(':').expect("static property");
+            let property = match property_type.trim_end_matches('?') {
+                "s" => json!({"type": "string"}),
+                "b" => json!({"type": "boolean"}),
+                "i" => json!({"type": "integer"}),
+                "n" => json!({"type": "number"}),
+                "strings" => json!({"type":"array","items":{"type":"string"}}),
+                "edits" => edits(),
+                "batchReads" => {
+                    json!({"type":"array","minItems":1,"maxItems":20,"items":{"type":"string"}})
+                }
+                "batchStats" => {
+                    json!({"type":"array","minItems":1,"maxItems":100,"items":{"type":"string"}})
+                }
+                "batchPatches" => json!({"type":"array","minItems":1,"maxItems":20,"items":{
+                    "type":"object","required":["path","expectedSha256","edits"],
+                    "properties":{"path":{"type":"string"},"expectedSha256":{"type":"string"},"edits":edits()},
+                    "additionalProperties":false
+                }}),
+                _ => unreachable!("static property type"),
+            };
+            properties.insert(name.to_owned(), property);
+            if !property_type.ends_with('?') {
+                required.push(name);
+            }
+        }
+        match json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
+        {
+            Value::Object(schema) => schema,
+            _ => unreachable!("object literal"),
+        }
+    }
+
+    pub fn validate_local(&self, args: &Map<String, Value>) -> ToolResult<()> {
+        let schema = self.schema();
+        let properties = &schema["properties"];
+        for required in schema["required"]
+            .as_array()
+            .expect("schema required array")
+        {
+            let key = required.as_str().expect("required field name");
+            if !args.contains_key(key) {
+                return Err(ToolError::invalid(format!("Missing {key}")));
+            }
+        }
+        for (key, value) in args {
+            let valid = match properties[key]["type"].as_str() {
+                Some("string") => value.is_string(),
+                Some("boolean") => value.is_boolean(),
+                Some("integer") => value.as_i64().is_some(),
+                Some("number") => value.as_f64().is_some_and(f64::is_finite),
+                Some("array") => value.is_array(),
+                _ => return Err(ToolError::invalid(format!("Unknown argument {key}"))),
+            };
+            if !valid {
+                return Err(ToolError::invalid(format!("Invalid value for {key}")));
+            }
+        }
+        Ok(())
+    }
+}
+
+macro_rules! tool {
+    ($name:literal, $command:literal, $access:ident, $description:literal, $properties:expr) => {
+        Tool {
+            name: $name,
+            command: $command,
+            access: Access::$access,
+            description: $description,
+            properties: $properties,
+        }
+    };
+}
+
+macro_rules! ui_tool {
+    ($name:literal, $command:literal, $access:ident, $description:literal, $extra:literal) => {
+        tool!(
+            $name,
+            $command,
+            $access,
+            $description,
+            concat!(
+                "windowHandle:s automationId:s? name:s? controlType:s? occurrenceIndex:i? ",
+                $extra
+            )
+        )
+    };
+}
+
+pub static TOOLS: &[Tool] = &[
+    tool!(
+        "chrome_targets_list",
+        "ChromeTargetsListCommand",
+        DevRead,
+        "List approved local Chrome DevTools targets, including extension workers and iframe targets.",
+        "urlContains:s? maxResults:i?"
+    ),
+    tool!(
+        "chrome_target_snapshot",
+        "ChromeTargetSnapshotCommand",
+        DevRead,
+        "Read Chrome frames and a bounded accessibility tree for a DevTools target.",
+        "targetId:s frameId:s? maxNodes:i?"
+    ),
+    tool!(
+        "chrome_target_evaluate",
+        "ChromeTargetEvaluateCommand",
+        DevWrite,
+        "Evaluate a JavaScript function in a selected local Chrome target or frame.",
+        "targetId:s function:s frameId:s?"
+    ),
+    tool!(
+        "browser_extension_inspect",
+        "BrowserExtensionInspectCommand",
+        DevRead,
+        "Inspect the selected Chrome context's extension metadata, console, and network records.",
+        "pageId:i? serviceWorkerId:s? maxConsoleMessages:i? maxNetworkRequests:i? includeStorage:b?"
+    ),
+    tool!(
+        "dom_event_trace",
+        "DomEventTraceCommand",
+        DevWrite,
+        "Trace DOM mutations, listener registrations, timers and animation frame requests, then restore the browser APIs.",
+        "pageId:i? durationMs:i? maxSamples:i? collectConsole:b?"
+    ),
+    tool!(
+        "extension_dev_workflow",
+        "ExtensionDevWorkflowCommand",
+        DevWrite,
+        "Build a browser extension from a writable workspace and optionally reload its selected context and capture diagnostics.",
+        "path:s packageScript:s? reloadSelectedExtension:b? testUrl:s? collectConsole:b? collectNetwork:b? timeoutSeconds:i?"
+    ),
+    tool!(
+        "project_verify",
+        "ProjectVerifyCommand",
+        DevWrite,
+        "Run the selected build, test, lint, or typecheck steps in a writable project workspace. Ask the user for confirmation before executing project code.",
+        "path:s projectType:s? steps:strings? configuration:s? timeoutSeconds:i? maxOutputBytes:i?"
+    ),
+    tool!(
+        "process_tree_supervisor",
+        "ProcessTreeSupervisorCommand",
+        DevWrite,
+        "Inspect related Windows processes and listening ports for a workspace, or terminate a PID guarded by process name.",
+        "action:s? path:s? rootPath:s? nameContains:s? includePorts:b? maxResults:i? processId:i? expectedProcessName:s? entireProcessTree:b? timeoutMs:i?"
+    ),
+    tool!(
+        "dev_session_run",
+        "DevSessionRunCommand",
+        DevWrite,
+        "Initialize, start, monitor, or stop a workspace dev-session profile. Ask the user before executing project commands.",
+        "action:s path:s? configRelativePath:s? profileName:s? sessionId:s? stdoutOffset:i? stderrOffset:i? maxOutputBytes:i? timeoutSeconds:i?"
+    ),
+    tool!(
+        "visual_regression_compare",
+        "VisualRegressionCompareCommand",
+        DevWrite,
+        "Capture a Chrome page baseline or compare it to a new screenshot and save a PNG diff in the project.",
+        "path:s action:s name:s pageId:i? fullPage:b? channelThreshold:i?"
+    ),
+    tool!(
+        "app_resolve",
+        "AppResolveCommand",
+        DesktopRead,
+        "Find an installed Windows application by short name or configured alias.",
+        "appId:s refresh:b?"
+    ),
+    tool!(
+        "app_open",
+        "AppOpenCommand",
+        DesktopWrite,
+        "Open an installed Windows application or focus its existing window.",
+        "appId:s arguments:strings? refresh:b? focusIfRunning:b? waitForWindow:b? windowTitleContains:s? timeoutMs:i? pollIntervalMs:i?"
+    ),
+    tool!(
+        "app_launch",
+        "AppLaunchCommand",
+        DesktopWrite,
+        "Launch a GUI executable in a workspace or from the Windows application allowlist.",
+        "executable:s arguments:strings? workingDirectory:s? waitForWindow:b? windowTitleContains:s? timeoutMs:i? pollIntervalMs:i?"
+    ),
+    tool!(
+        "app_close",
+        "AppCloseCommand",
+        DesktopWrite,
+        "Gracefully close a selected Windows application. Force termination requires an explicit argument.",
+        "processId:i? processName:s? allMatches:b? force:b? entireProcessTree:b? timeoutMs:i?"
+    ),
+    tool!(
+        "process_kill",
+        "ProcessKillCommand",
+        DesktopWrite,
+        "Terminate a selected process in the interactive session. Ask the user for confirmation before executing.",
+        "processId:i expectedProcessName:s? entireProcessTree:b? timeoutMs:i?"
+    ),
+    tool!(
+        "workspace_list",
+        "WorkspaceListCommand",
+        Read,
+        "List Windows workspaces and the fixed drive roots available to a paired Shared agent.",
+        ""
+    ),
+    tool!(
+        "workspace_resolve",
+        "WorkspaceResolveCommand",
+        Read,
+        "Resolve a path within a configured workspace or an available fixed-drive alias such as drive-d.",
+        "workspace:s relativePath:s? requireWritable:b?"
+    ),
+    tool!(
+        "git_status",
+        "GitStatusCommand",
+        Read,
+        "Read working tree changes and branch tracking information for an authorized Git repository.",
+        "path:s includeUntracked:b? maxEntries:i?"
+    ),
+    tool!(
+        "git_diff",
+        "GitDiffCommand",
+        Read,
+        "Read a bounded staged or unstaged Git patch for authorized files. Literal repository-relative path specs can narrow the patch.",
+        "path:s staged:b? includeUntracked:b? pathSpecs:strings? contextLines:i? maxBytes:i?"
+    ),
+    tool!(
+        "git_log",
+        "GitLogCommand",
+        Read,
+        "Read bounded Git history with optional author, date, and literal repository-relative path filters.",
+        "path:s maxCount:i? skip:i? pathSpec:s? author:s? since:s? until:s? includeStats:b?"
+    ),
+    tool!(
+        "git_show",
+        "GitShowCommand",
+        Read,
+        "Read a commit's metadata, statistics, and a bounded patch for authorized files.",
+        "path:s revision:s pathSpecs:strings? includePatch:b? includeStats:b? contextLines:i? maxBytes:i?"
+    ),
+    tool!(
+        "git_restore_file",
+        "GitRestoreFileCommand",
+        Write,
+        "Restore one regular file from HEAD with an optional SHA-256 guard. Ask the user for confirmation before executing.",
+        "path:s pathSpec:s expectedSha256:s?"
+    ),
+    tool!(
+        "git_refresh_index",
+        "GitRefreshIndexCommand",
+        Write,
+        "Refresh Git stat information for one tracked file whose content matches the index.",
+        "path:s pathSpec:s"
+    ),
+    tool!(
+        "git_push",
+        "GitPushCommand",
+        Write,
+        "Publish a local branch to its configured Git remote. Ask the user to confirm before publishing.",
+        "path:s remote:s? branch:s? setUpstream:b? timeoutSeconds:i? maxOutputBytes:i?"
+    ),
+    tool!(
+        "repo_task_checkpoint",
+        "RepoTaskCheckpointCommand",
+        DevWrite,
+        "Save, read, list, or clear repository checkpoints with Git branch and changed-file metadata.",
+        "path:s action:s? note:s? testSummary:s? debounceSeconds:i? maxEntries:i? listCount:i?"
+    ),
+    tool!(
+        "powershell_exec",
+        "PowerShellExecuteCommand",
+        DevWrite,
+        "Run a bounded PowerShell 7 script from an allowed directory. On a paired Shared device, use an absolute directory on a fixed drive. Commands have the Windows user's permissions. Ask the user for confirmation before executing.",
+        "workingDirectory:s script:s timeoutSeconds:i? maxOutputBytes:i?"
+    ),
+    tool!(
+        "powershell_exec_visible",
+        "PowerShellExecuteVisibleCommand",
+        DevWrite,
+        "Run PowerShell 7 in a visible Windows console and capture its transcript. Ask the user for confirmation before executing.",
+        "workingDirectory:s script:s elevated:b? timeoutSeconds:i? maxOutputBytes:i?"
+    ),
+    tool!(
+        "powershell_start",
+        "PowerShellStartCommand",
+        DevWrite,
+        "Start a PowerShell 7 script in a writable workspace for polling or cancellation. Ask the user for confirmation before executing.",
+        "workingDirectory:s script:s timeoutSeconds:i? maxOutputBytes:i?"
+    ),
+    tool!(
+        "powershell_status",
+        "PowerShellStatusCommand",
+        DevRead,
+        "Read a PowerShell session state and its output from the supplied byte offsets.",
+        "sessionId:s stdoutOffset:i? stderrOffset:i? maxOutputBytes:i?"
+    ),
+    tool!(
+        "powershell_cancel",
+        "PowerShellCancelCommand",
+        DevWrite,
+        "Cancel a PowerShell session on this device and return its final state.",
+        "sessionId:s"
+    ),
+    tool!(
+        "fs_read",
+        "ReadFileCommand",
+        Read,
+        "Read UTF-8 text and its SHA-256.",
+        "path:s"
+    ),
+    tool!(
+        "fs_read_range",
+        "ReadRangeCommand",
+        Read,
+        "Read a range of UTF-8 text lines starting at one.",
+        "path:s startLine:i? lineCount:i?"
+    ),
+    tool!(
+        "fs_batch_read",
+        "BatchReadCommand",
+        Read,
+        "Read up to 20 UTF-8 files with per-file status and a shared response byte budget.",
+        "paths:batchReads maxBytesPerFile:i? maxTotalBytes:i?"
+    ),
+    tool!(
+        "fs_stat",
+        "StatCommand",
+        Read,
+        "Get file or directory metadata and the SHA-256 of bounded files.",
+        "path:s"
+    ),
+    tool!(
+        "fs_batch_stat",
+        "BatchStatCommand",
+        Read,
+        "Get metadata for up to 100 filesystem paths in input order.",
+        "paths:batchStats"
+    ),
+    tool!(
+        "fs_list",
+        "ListDirectoryCommand",
+        Read,
+        "List the immediate contents of a directory. On a paired Shared device, use an absolute path on an available fixed drive, such as D:\\ or D:\\Projects.",
+        "path:s maxEntries:i?"
+    ),
+    tool!(
+        "fs_tree",
+        "TreeCommand",
+        Read,
+        "List a bounded directory tree.",
+        "path:s maxDepth:i? maxEntries:i? includeHidden:b?"
+    ),
+    tool!(
+        "fs_search",
+        "SearchFilesCommand",
+        Read,
+        "Search for a literal substring in file names or UTF-8 file contents.",
+        "path:s query:s maxDepth:i? maxResults:i?"
+    ),
+    tool!(
+        "fs_search_context",
+        "SearchContextCommand",
+        Read,
+        "Find matching UTF-8 lines by literal text or regex, with context, globs, and file SHA-256.",
+        "path:s query:s useRegex:b? caseSensitive:b? includeGlobs:strings? excludeGlobs:strings? contextBefore:i? contextAfter:i? maxResults:i? maxDepth:i?"
+    ),
+    tool!(
+        "fs_write",
+        "WriteFileCommand",
+        Write,
+        "Create UTF-8 text or replace it using the SHA-256 returned by fs_read.",
+        "path:s content:s expectedSha256:s? createIfMissing:b?"
+    ),
+    tool!(
+        "fs_patch",
+        "PatchFileCommand",
+        Write,
+        "Apply exact text replacements using the SHA-256 returned by fs_read.",
+        "path:s expectedSha256:s edits:edits"
+    ),
+    tool!(
+        "fs_batch_patch",
+        "MultiFilePatchCommand",
+        Write,
+        "Patch up to 20 UTF-8 files with exact replacements and individual SHA-256 guards.",
+        "items:batchPatches"
+    ),
+    tool!(
+        "fs_mkdir",
+        "CreateDirectoryCommand",
+        Write,
+        "Create a directory at an allowed writable path.",
+        "path:s recursive:b?"
+    ),
+    tool!(
+        "fs_delete",
+        "DeleteCommand",
+        Write,
+        "Delete one file in a writable workspace, optionally guarded by SHA-256. Ask the user for confirmation before executing.",
+        "path:s expectedSha256:s? missingOk:b?"
+    ),
+    tool!(
+        "fs_rmdir",
+        "RemoveDirectoryCommand",
+        Write,
+        "Remove one empty directory at an allowed writable path. Ask the user for confirmation before executing.",
+        "path:s missingOk:b?"
+    ),
+    tool!(
+        "fs_copy",
+        "CopyCommand",
+        Write,
+        "Copy a file or a bounded directory tree to a writable workspace. Ask the user for confirmation before executing.",
+        "path:s destination:s overwrite:b? expectedSourceSha256:s? recursive:b? maxEntries:i? maxTotalBytes:i?"
+    ),
+    tool!(
+        "fs_move",
+        "MoveCommand",
+        Write,
+        "Move or rename a workspace file or directory, with an optional source SHA-256 guard. Ask the user for confirmation before executing.",
+        "path:s destination:s overwrite:b? expectedSha256:s?"
+    ),
+    tool!(
+        "window_list",
+        "WindowListCommand",
+        DesktopRead,
+        "List Windows desktop windows and their handles.",
+        "includeInvisible:b? includeUntitled:b? maxWindows:i?"
+    ),
+    tool!(
+        "window_focus",
+        "WindowFocusCommand",
+        DesktopWrite,
+        "Bring a window to the foreground.",
+        "windowHandle:s"
+    ),
+    tool!(
+        "window_move",
+        "WindowMoveCommand",
+        DesktopWrite,
+        "Move and resize a window in physical screen pixels.",
+        "windowHandle:s x:i y:i width:i height:i restoreIfNeeded:b?"
+    ),
+    tool!(
+        "window_close",
+        "WindowCloseCommand",
+        DesktopWrite,
+        "Request a graceful close for a window.",
+        "windowHandle:s"
+    ),
+    tool!(
+        "screen_screenshot",
+        "ScreenScreenshotCommand",
+        DesktopRead,
+        "Capture the virtual desktop, a monitor, or a region as PNG.",
+        "monitorIndex:i? x:i? y:i? width:i? height:i? maxWidth:i? maxHeight:i?"
+    ),
+    tool!(
+        "window_screenshot",
+        "WindowScreenshotCommand",
+        DesktopRead,
+        "Capture the visible screen rectangle of a window as PNG.",
+        "windowHandle:s maxWidth:i? maxHeight:i?"
+    ),
+    tool!(
+        "screen_click",
+        "ScreenClickCommand",
+        DesktopWrite,
+        "Click physical screen coordinates inside the specified foreground window.",
+        "expectedForegroundWindowHandle:s x:i y:i monitorIndex:i? button:s? clickCount:i? expectedProcessId:i? expectedWindowTitle:s?"
+    ),
+    tool!(
+        "screen_double_click",
+        "ScreenClickCommand",
+        DesktopWrite,
+        "Double-click physical screen coordinates inside the specified foreground window.",
+        "expectedForegroundWindowHandle:s x:i y:i monitorIndex:i? expectedProcessId:i? expectedWindowTitle:s?"
+    ),
+    tool!(
+        "screen_right_click",
+        "ScreenClickCommand",
+        DesktopWrite,
+        "Right-click physical screen coordinates inside the specified foreground window.",
+        "expectedForegroundWindowHandle:s x:i y:i monitorIndex:i? expectedProcessId:i? expectedWindowTitle:s?"
+    ),
+    tool!(
+        "window_click",
+        "WindowClickCommand",
+        DesktopWrite,
+        "Click a window-relative point after verifying the foreground and the hit target.",
+        "windowHandle:s x:i y:i button:s? clickCount:i? expectedProcessId:i? expectedWindowTitle:s?"
+    ),
+    tool!(
+        "screen_scroll",
+        "ScreenScrollCommand",
+        DesktopWrite,
+        "Send vertical or horizontal scroll input at a guarded physical screen point.",
+        "expectedForegroundWindowHandle:s x:i y:i direction:s notches:i? monitorIndex:i? expectedProcessId:i? expectedWindowTitle:s?"
+    ),
+    tool!(
+        "screen_drag",
+        "ScreenDragCommand",
+        DesktopWrite,
+        "Drag between physical screen points while verifying the foreground window.",
+        "expectedForegroundWindowHandle:s startX:i startY:i endX:i endY:i button:s? durationMs:i? steps:i? startMonitorIndex:i? endMonitorIndex:i? expectedProcessId:i? expectedWindowTitle:s?"
+    ),
+    tool!(
+        "window_drag",
+        "WindowDragCommand",
+        DesktopWrite,
+        "Drag between points relative to the initial window bounds.",
+        "windowHandle:s startX:i startY:i endX:i endY:i button:s? durationMs:i? steps:i? expectedProcessId:i? expectedWindowTitle:s?"
+    ),
+    tool!(
+        "ui_tree",
+        "UiTreeCommand",
+        DesktopRead,
+        "Read a bounded Windows UI Automation control tree.",
+        "windowHandle:s maxDepth:i? maxNodes:i?"
+    ),
+    tool!(
+        "ui_find",
+        "UiFindCommand",
+        DesktopRead,
+        "Find controls in a window by automation ID, name, or control type.",
+        "windowHandle:s automationId:s? nameContains:s? controlType:s? maxDepth:i? maxResults:i?"
+    ),
+    tool!(
+        "ui_click",
+        "UiClickCommand",
+        DesktopWrite,
+        "Invoke a control in a window by automation ID, name, or control type.",
+        "windowHandle:s automationId:s? name:s? controlType:s? occurrenceIndex:i? focusWindow:b?"
+    ),
+    ui_tool!(
+        "ui_focus",
+        "UiFocusCommand",
+        DesktopWrite,
+        "Set keyboard focus to the selected control and verify focus.",
+        ""
+    ),
+    ui_tool!(
+        "ui_get_state",
+        "UiGetStateCommand",
+        DesktopRead,
+        "Get a control's enabled, focus, selection, check, and expansion states.",
+        "focusWindow:b?"
+    ),
+    ui_tool!(
+        "ui_get_value",
+        "UiGetValueCommand",
+        DesktopRead,
+        "Read the value of a UI Automation control.",
+        "focusWindow:b?"
+    ),
+    ui_tool!(
+        "ui_set_value",
+        "UiSetValueCommand",
+        DesktopWrite,
+        "Set or append to the selected UI Automation control's value.",
+        "value:s append:b? focusWindow:b?"
+    ),
+    ui_tool!(
+        "ui_get_text",
+        "UiGetTextCommand",
+        DesktopRead,
+        "Read bounded document, visible, or selected text from a control.",
+        "scope:s? startLine:i? lineCount:i? maxCharacters:i? focusWindow:b?"
+    ),
+    ui_tool!(
+        "ui_toggle",
+        "UiToggleCommand",
+        DesktopWrite,
+        "Turn a UI Automation toggle on, off, or change its state.",
+        "action:s? focusWindow:b?"
+    ),
+    ui_tool!(
+        "ui_expand_collapse",
+        "UiExpandCollapseCommand",
+        DesktopWrite,
+        "Expand, collapse, or toggle a UI Automation control.",
+        "action:s? focusWindow:b?"
+    ),
+    ui_tool!(
+        "ui_select",
+        "UiSelectCommand",
+        DesktopWrite,
+        "Select a control, add it to the selection, or remove it from the selection.",
+        "action:s? focusWindow:b?"
+    ),
+    ui_tool!(
+        "ui_range_value",
+        "UiRangeValueCommand",
+        DesktopWrite,
+        "Read or change a UI Automation range value.",
+        "action:s? value:n? focusWindow:b?"
+    ),
+    ui_tool!(
+        "ui_scroll",
+        "UiScrollCommand",
+        DesktopWrite,
+        "Scroll a UI Automation control or the window's root scroll provider.",
+        "direction:s amount:s? focusWindow:b?"
+    ),
+    ui_tool!(
+        "ui_wait",
+        "UiWaitCommand",
+        DesktopRead,
+        "Wait for a control's availability, focus, enabled state, or value condition.",
+        "condition:s? expectedValue:s? timeoutMs:i? pollIntervalMs:i?"
+    ),
+    ui_tool!(
+        "ui_grid_read",
+        "UiGridReadCommand",
+        DesktopRead,
+        "Read a bounded rectangle of grid cells and headers.",
+        "rowStart:i? rowCount:i? columnStart:i? columnCount:i? maxCells:i? focusWindow:b?"
+    ),
+    ui_tool!(
+        "ui_grid_select",
+        "UiGridSelectCommand",
+        DesktopWrite,
+        "Select, deselect, or activate a UI Automation grid cell.",
+        "row:i? column:i? action:s? focusWindow:b?"
+    ),
+    ui_tool!(
+        "file_dialog_set_path",
+        "FileDialogSetPathCommand",
+        DesktopWrite,
+        "Set and verify a file dialog's file-name field. Optionally submit the verified path.",
+        "path:s focusWindow:b? submit:b?"
+    ),
+    tool!(
+        "ui_type_text",
+        "UiTypeTextCommand",
+        DesktopWrite,
+        "Type Unicode text into a guarded foreground window.",
+        "windowHandle:s text:s automationId:s? name:s? controlType:s? occurrenceIndex:i? focusWindow:b?"
+    ),
+    tool!(
+        "ui_hotkey",
+        "UiPressKeyCommand",
+        DesktopWrite,
+        "Send a key chord such as CTRL+S to a guarded foreground window.",
+        "windowHandle:s keys:s automationId:s? name:s? controlType:s? occurrenceIndex:i? focusWindow:b?"
+    ),
+    tool!(
+        "clipboard_get",
+        "ClipboardGetCommand",
+        DesktopRead,
+        "Read clipboard text.",
+        "maxCharacters:i?"
+    ),
+    tool!(
+        "clipboard_set",
+        "ClipboardSetCommand",
+        DesktopWrite,
+        "Replace clipboard text.",
+        "text:s verify:b?"
+    ),
+    tool!(
+        "process_list",
+        "ProcessListCommand",
+        DesktopRead,
+        "List Windows processes.",
+        "nameContains:s? includeWindowless:b? maxResults:i?"
+    ),
+    tool!(
+        "process_wait",
+        "ProcessWaitCommand",
+        DesktopRead,
+        "Wait for a process selected by PID or name to appear or exit.",
+        "processId:i? processName:s? occurrenceIndex:i? condition:s? timeoutMs:i? pollIntervalMs:i?"
+    ),
+    tool!(
+        "window_wait",
+        "WindowWaitCommand",
+        DesktopRead,
+        "Wait for a selected window to appear, disappear, move to foreground, or have a matching title.",
+        "windowHandle:s? processId:i? processName:s? className:s? title:s? titleContains:s? occurrenceIndex:i? condition:s? expectedTitle:s? includeInvisible:b? timeoutMs:i? pollIntervalMs:i?"
+    ),
+];
+
+pub struct Agent {
+    pub desktop: bool,
+    workspaces: Workspaces,
+    operations: Arc<tokio::sync::Semaphore>,
+    execution: Arc<tokio::sync::Mutex<()>>,
+    shell: powershell::Sessions,
+    apps: apps::Apps,
+    chrome: chrome::Browser,
+    external: Option<Arc<external::Host>>,
+    external_allowlist: Option<BTreeSet<String>>,
+    browser_workflows: tokio::sync::Mutex<()>,
+}
+
+impl Agent {
+    pub fn new(workspaces: Workspaces, desktop: bool) -> Self {
+        Self {
+            desktop,
+            workspaces,
+            operations: Arc::new(tokio::sync::Semaphore::new(4)),
+            execution: Arc::new(tokio::sync::Mutex::new(())),
+            shell: powershell::Sessions::default(),
+            apps: apps::Apps::default(),
+            chrome: chrome::Browser::default(),
+            external: None,
+            external_allowlist: None,
+            browser_workflows: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    pub fn with_app_config(mut self, config: apps::Config) -> Self {
+        self.apps = apps::Apps::new(config);
+        self
+    }
+
+    pub fn with_external(mut self, external: Arc<external::Host>) -> Self {
+        self.external = Some(external);
+        self
+    }
+
+    pub fn restrict_external(&mut self, allowlist: BTreeSet<String>) {
+        self.external_allowlist = Some(allowlist);
+    }
+
+    pub(crate) fn enable_fixed_drives(&mut self, cache: std::path::PathBuf) {
+        self.workspaces.enable_fixed_drives(cache);
+    }
+
+    pub async fn execute(self: &Arc<Self>, tool: &'static Tool, args: Value) -> ToolResult {
+        if tool.access.desktop() && !self.desktop {
+            return Err(ToolError::new(
+                "ACCESS_DENIED",
+                "Desktop tools are disabled",
+            ));
+        }
+        if tool.command.starts_with("PowerShell") {
+            return self
+                .shell
+                .execute(&self.workspaces, tool.command, args)
+                .await;
+        }
+        if tool.command == "ProcessTreeSupervisorCommand" {
+            return process_supervisor::execute(&self.workspaces, &self.shell, args).await;
+        }
+        if tool.command == "DevSessionRunCommand" {
+            return crate::dev_sessions::execute(&self.workspaces, &self.shell, args).await;
+        }
+        let permit = self
+            .operations
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ToolError::new("COMMAND_CAPACITY_EXCEEDED", "Agent is busy"))?;
+        match tool.command {
+            "ChromeTargetsListCommand"
+            | "ChromeTargetSnapshotCommand"
+            | "ChromeTargetEvaluateCommand" => {
+                let _permit = permit;
+                return self.chrome.execute(tool.command, args).await;
+            }
+            "BrowserExtensionInspectCommand"
+            | "DomEventTraceCommand"
+            | "ExtensionDevWorkflowCommand"
+            | "VisualRegressionCompareCommand" => {
+                let _permit = permit;
+                let _workflow = self.browser_workflows.lock().await;
+                if let Some(allowlist) = &self.external_allowlist {
+                    chrome_workflows::authorize(allowlist, tool.command, &args)?;
+                }
+                let external = self.external.as_deref().ok_or_else(|| {
+                    ToolError::new(
+                        "EXTERNAL_TOOL_FAILED",
+                        "Enable chrome-devtools on this device",
+                    )
+                })?;
+                return chrome_workflows::execute(external, &self.workspaces, tool.command, args)
+                    .await;
+            }
+            "ProjectVerifyCommand" => {
+                let _permit = permit;
+                return project::execute(&self.workspaces, args).await;
+            }
+            _ => {}
+        }
+        if matches!(
+            tool.command,
+            "UiWaitCommand"
+                | "ProcessWaitCommand"
+                | "WindowWaitCommand"
+                | "AppOpenCommand"
+                | "AppLaunchCommand"
+                | "AppCloseCommand"
+                | "ProcessKillCommand"
+        ) {
+            let agent = Arc::clone(self);
+            return tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                match tool.command {
+                    "UiWaitCommand" => uia::execute(tool.command, args),
+                    "AppOpenCommand" | "AppLaunchCommand" => {
+                        agent.apps.execute(&agent.workspaces, tool.command, args)
+                    }
+                    _ => desktop::execute(tool.command, args),
+                }
+            })
+            .await
+            .map_err(|_| ToolError::new("INTERNAL_ERROR", "UI wait task stopped unexpectedly"))?;
+        }
+        // Waiting here lets a disconnected client drop queued commands before they start.
+        let guard = self.execution.clone().lock_owned().await;
+        if matches!(
+            tool.command,
+            "GitStatusCommand"
+                | "GitDiffCommand"
+                | "GitLogCommand"
+                | "GitShowCommand"
+                | "GitRestoreFileCommand"
+                | "GitRefreshIndexCommand"
+                | "GitPushCommand"
+                | "RepoTaskCheckpointCommand"
+        ) {
+            let _permit = permit;
+            let _guard = guard;
+            return git::execute(&self.workspaces, tool.command, args).await;
+        }
+        let agent = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _guard = guard;
+            match tool.command {
+                "AppResolveCommand" => agent.apps.execute(&agent.workspaces, tool.command, args),
+                command
+                    if command.starts_with("Ui")
+                        && !matches!(command, "UiTypeTextCommand" | "UiPressKeyCommand")
+                        || command == "FileDialogSetPathCommand" =>
+                {
+                    uia::execute(tool.command, args)
+                }
+                _ if tool.access.desktop() => desktop::execute(tool.command, args),
+                _ => agent.workspaces.execute(tool.command, args),
+            }
+        })
+        .await
+        .map_err(|_| ToolError::new("INTERNAL_ERROR", "Agent task stopped unexpectedly"))?
+    }
+}
+
+pub fn parse<T: DeserializeOwned>(args: Value) -> ToolResult<T> {
+    serde_json::from_value(args).map_err(|error| ToolError::invalid(error.to_string()))
+}
+
+pub fn within(value: i32, min: i32, max: i32, name: &str) -> ToolResult<i32> {
+    if (min..=max).contains(&value) {
+        Ok(value)
+    } else {
+        Err(ToolError::invalid(format!(
+            "{name} must be between {min} and {max}"
+        )))
+    }
+}
+
+pub fn sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{external, files::WorkspaceConfig};
+    use std::{path::Path, process::Command, time::Duration};
+
+    fn workspace(path: &Path, writable: bool) -> Arc<Agent> {
+        Arc::new(Agent::new(
+            Workspaces::new(vec![WorkspaceConfig {
+                alias: "fixture".into(),
+                path: path.to_owned(),
+                writable,
+                description: None,
+            }])
+            .unwrap(),
+            false,
+        ))
+    }
+
+    async fn call(agent: &Arc<Agent>, name: &str, args: Value) -> ToolResult {
+        let tool = TOOLS.iter().find(|tool| tool.name == name).unwrap();
+        tool.validate_local(args.as_object().unwrap())?;
+        agent.execute(tool, args).await
+    }
+
+    #[tokio::test]
+    async fn paired_fixed_drive_mode_runs_native_tools_without_a_configured_workspace() {
+        let fixture = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let cache = fixture.path().join("fixed-drives.json");
+        crate::control_center::refresh_fixed_drives(&cache).unwrap();
+
+        let mut agent = Agent::new(Workspaces::new(vec![]).unwrap(), false);
+        agent.enable_fixed_drives(cache.clone());
+        let agent = Arc::new(agent);
+        let dir = fixture.path().join("outside-workspace");
+        let file = dir.join("note.txt");
+        let drive = dir.ancestors().last().unwrap();
+        let available = call(&agent, "workspace_list", json!({})).await.unwrap();
+        let entry = available["workspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["rootPath"] == json!(drive))
+            .unwrap();
+        assert_eq!(entry["writable"], true);
+        let resolved = call(
+            &agent,
+            "workspace_resolve",
+            json!({"workspace":entry["alias"],"requireWritable":true}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved["writable"], true);
+
+        call(&agent, "fs_mkdir", json!({"path":dir})).await.unwrap();
+        call(
+            &agent,
+            "fs_write",
+            json!({"path":file,"content":"hello","createIfMissing":true}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            call(&agent, "fs_read", json!({"path":file})).await.unwrap()["content"],
+            "hello"
+        );
+        assert_eq!(
+            call(&agent, "fs_list", json!({"path":dir})).await.unwrap()["totalFiles"],
+            1
+        );
+        let shell = call(
+            &agent,
+            "powershell_exec",
+            json!({"workingDirectory":dir,"script":"Write-Output 'fixed-drive-ok'"}),
+        )
+        .await;
+        match shell {
+            Ok(result) => assert!(
+                result["stdout"]
+                    .as_str()
+                    .unwrap()
+                    .contains("fixed-drive-ok"),
+                "{result}"
+            ),
+            Err(error) if matches!(error.code(), "ACCESS_DENIED" | "POWERSHELL_NOT_AVAILABLE") => {
+                eprintln!(
+                    "PowerShell runtime fixture requires a non-elevated Windows process with PowerShell 7: {error:?}"
+                );
+            }
+            Err(error) => panic!("Unexpected PowerShell failure: {error:?}"),
+        }
+
+        let root_removal = call(&agent, "fs_rmdir", json!({"path":drive}))
+            .await
+            .unwrap_err();
+        assert_eq!(root_removal.code(), "ACCESS_DENIED");
+        call(&agent, "fs_delete", json!({"path":file}))
+            .await
+            .unwrap();
+        call(&agent, "fs_rmdir", json!({"path":dir})).await.unwrap();
+        assert!(!dir.exists());
+
+        std::fs::write(cache, "[]").unwrap();
+        let denied = call(&agent, "fs_stat", json!({"path":fixture.path()}))
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code(), "PATH_OUTSIDE_ALLOWED_ROOT");
+    }
+
+    #[tokio::test]
+    async fn git_dispatch_returns_real_status_diff_log_and_show() {
+        let Some(git) = external::executable(Path::new("git.exe")) else {
+            return;
+        };
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let run = |args: &[&str]| {
+            let output = Command::new(&git)
+                .current_dir(root.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run(&["init", "-q"]);
+        std::fs::write(root.path().join("note.txt"), "first\n").unwrap();
+        run(&["add", "note.txt"]);
+        run(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "first",
+        ]);
+        std::fs::write(root.path().join("note.txt"), "second\n").unwrap();
+        std::fs::write(root.path().join("new.txt"), "untracked\n").unwrap();
+        std::fs::write(root.path().join(".env"), "outside Git MCP policy\n").unwrap();
+        let agent = workspace(root.path(), false);
+        let path = root.path();
+        let status = call(&agent, "git_status", json!({"path":path}))
+            .await
+            .unwrap();
+        assert_eq!(status["omittedEntries"], 1);
+        assert_eq!(status["entries"][0]["path"], "note.txt");
+        let diff = call(&agent, "git_diff", json!({"path":path}))
+            .await
+            .unwrap();
+        let patch = diff["diff"].as_str().unwrap();
+        assert!(
+            patch.contains("+second")
+                && patch.contains("+untracked")
+                && !patch.contains("outside Git MCP policy")
+        );
+        let log = call(&agent, "git_log", json!({"path":path,"includeStats":true}))
+            .await
+            .unwrap();
+        assert_eq!(log["commits"][0]["subject"], "first");
+        assert_eq!(log["commits"][0]["filesChanged"], 1);
+        let show = call(&agent, "git_show", json!({"path":path,"revision":"HEAD"}))
+            .await
+            .unwrap();
+        assert_eq!(show["commit"]["author"]["name"], "Fixture");
+        assert_eq!(show["stats"]["insertions"], 1);
+        assert!(show["patch"].as_str().unwrap().contains("+first"));
+    }
+
+    #[tokio::test]
+    async fn git_restore_and_index_refresh_preserve_the_staged_version() {
+        let Some(git) = external::executable(Path::new("git.exe")) else {
+            return;
+        };
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let path = root.path();
+        let run = |args: &[&str]| {
+            let output = Command::new(&git)
+                .current_dir(path)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output.stdout
+        };
+        run(&["init", "-q"]);
+        let file = path.join("binary.dat");
+        let original = [0, 2, 255, 1];
+        std::fs::write(&file, original).unwrap();
+        run(&["add", "binary.dat"]);
+        run(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "commit",
+        ]);
+        let staged = [0, 2, 255, 2];
+        std::fs::write(&file, staged).unwrap();
+        run(&["add", "binary.dat"]);
+        let index = run(&["rev-parse", ":binary.dat"]);
+        let agent = workspace(path, true);
+        let args = json!({"path":path,"pathSpec":"binary.dat"});
+        let denied = call(&workspace(path, false), "git_restore_file", args.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code(), "WRITE_NOT_ALLOWED");
+        let refreshed = call(&agent, "git_refresh_index", args.clone())
+            .await
+            .unwrap();
+        assert_eq!(refreshed["cleanAfterRefresh"], true, "{refreshed}");
+        let mut guarded = args.clone();
+        guarded["expectedSha256"] = json!(sha256(b"wrong"));
+        assert_eq!(
+            call(&agent, "git_restore_file", guarded)
+                .await
+                .unwrap_err()
+                .code(),
+            "HASH_MISMATCH"
+        );
+        let restored = call(&agent, "git_restore_file", args.clone())
+            .await
+            .unwrap();
+        assert_eq!(restored["previousSha256"], sha256(&staged));
+        assert_eq!(std::fs::read(file).unwrap(), original);
+        assert_eq!(run(&["rev-parse", ":binary.dat"]), index);
+        assert_eq!(
+            call(&agent, "git_refresh_index", args)
+                .await
+                .unwrap_err()
+                .code(),
+            "FILE_CONFLICT"
+        );
+        let save = json!({"path":path,"note":"fixture note","testSummary":"passed"});
+        let checkpoint = call(&agent, "repo_task_checkpoint", save.clone())
+            .await
+            .unwrap();
+        assert_eq!(checkpoint["data"]["saved"], true);
+        let duplicate = call(&agent, "repo_task_checkpoint", save).await.unwrap();
+        assert_eq!(duplicate["data"]["reason"], "debounced_duplicate");
+        let latest = call(
+            &workspace(path, false),
+            "repo_task_checkpoint",
+            json!({"path":path,"action":"latest"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(latest["data"]["checkpoint"]["note"], "fixture note");
+        let cleared = call(
+            &agent,
+            "repo_task_checkpoint",
+            json!({"path":path,"action":"clear"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cleared["data"]["cleared"], true);
+    }
+
+    #[tokio::test]
+    async fn app_resolve_validates_names_and_process_kill_protects_agent() {
+        let agent = Arc::new(Agent::new(Workspaces::new(vec![]).unwrap(), true));
+        let invalid = call(
+            &agent,
+            "app_resolve",
+            json!({"appId":"C:\\Windows\\notepad.exe"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(invalid.code(), "INVALID_REQUEST");
+        let first = call(&agent, "app_resolve", json!({"appId":" NOTEPAD.EXE "}))
+            .await
+            .unwrap();
+        assert_eq!(first["normalizedAppId"], "notepad");
+        if first["resolved"] == true {
+            let second = call(&agent, "app_resolve", json!({"appId":"Notepad"}))
+                .await
+                .unwrap();
+            assert_eq!(second["cacheHit"], true);
+            assert_eq!(second["executablePath"], first["executablePath"]);
+        }
+        let guarded = call(
+            &agent,
+            "process_kill",
+            json!({"processId":std::process::id()}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(guarded.code(), "PROCESS_KILL_PROTECTED");
+    }
+
+    #[tokio::test]
+    async fn project_verify_runs_node_steps_in_workspace_order() {
+        if external::executable(Path::new("node.exe")).is_none() {
+            return;
+        }
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let path = root.path();
+        std::fs::write(path.join("package.json"),json!({"name":"agentbridge-tool-fixture","version":"1.0.0",
+            "scripts":{"build":"node -e \"console.log('native-project-fixture')\"","test":"node -e \"process.exit(2)\""}}).to_string()).unwrap();
+        let input = json!({"path":path,"projectType":"node","steps":["build","test","lint"],"timeoutSeconds":15});
+        assert_eq!(
+            call(&workspace(path, false), "project_verify", input.clone())
+                .await
+                .unwrap_err()
+                .code(),
+            "WRITE_NOT_ALLOWED"
+        );
+        let result = call(&workspace(path, true), "project_verify", input)
+            .await
+            .unwrap();
+        assert_eq!(result["detectedProjectType"], "node");
+        assert_eq!(result["steps"][0]["success"], true, "{result}");
+        assert!(
+            result["steps"][0]["output"]
+                .as_str()
+                .unwrap()
+                .contains("native-project-fixture")
+        );
+        assert_eq!(result["steps"][1]["exitCode"], 2);
+        assert_eq!(result["steps"][2]["skipped"], true);
+    }
+
+    #[tokio::test]
+    async fn dev_session_reads_workspace_config_and_collects_child_output() {
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let path = root.path();
+        let agent = workspace(path, true);
+        let config = call(
+            &agent,
+            "dev_session_run",
+            json!({"action":"init","path":path}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(config["data"]["created"], true);
+        let existing = call(
+            &agent,
+            "dev_session_run",
+            json!({"action":"init","path":path}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(existing["data"]["reason"], "already_exists");
+        let config = path.join(".agentbridge/dev-sessions.json");
+        std::fs::write(
+            config,
+            json!({"profiles":{"default":{"commands":[
+            {"name":"fixture","command":"Write-Output 'dev-session-fixture'"}]}}})
+            .to_string(),
+        )
+        .unwrap();
+        let start = match call(
+            &agent,
+            "dev_session_run",
+            json!({"action":"start","path":path,"timeoutSeconds":30}),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(error)
+                if matches!(
+                    error.code(),
+                    "ACCESS_DENIED" | "POWERSHELL_NOT_FOUND" | "POWERSHELL_NOT_AVAILABLE"
+                ) =>
+            {
+                return;
+            }
+            Err(error) => panic!("{error:?}"),
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        let status = loop {
+            let status = call(
+                &agent,
+                "dev_session_run",
+                json!({"action":"status","sessionId":start["sessionId"]}),
+            )
+            .await
+            .unwrap();
+            if status["state"] != "running" {
+                break status;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{status}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert_eq!(status["state"], "completed", "{status}");
+        let folder = Path::new(start["sessionDirectory"].as_str().unwrap());
+        assert!(
+            std::fs::read_to_string(folder.join("fixture.stdout.log"))
+                .unwrap()
+                .contains("dev-session-fixture")
+        );
+        assert!(folder.join("session.json").is_file());
+    }
+
+    #[tokio::test]
+    async fn native_remove_commands_respect_hashes_and_never_remove_nonempty_directories() {
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let dir = root.path().join("folder");
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("note.txt");
+        std::fs::write(&file, b"original").unwrap();
+        let agent = workspace(root.path(), true);
+        let error = call(
+            &agent,
+            "fs_delete",
+            json!({"path":file,"expectedSha256":sha256(b"different")}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(json!(error)["code"], "HASH_MISMATCH");
+        let error = call(&agent, "fs_rmdir", json!({"path":dir}))
+            .await
+            .unwrap_err();
+        assert_eq!(json!(error)["code"], "DIRECTORY_NOT_EMPTY");
+        let removed = call(
+            &agent,
+            "fs_delete",
+            json!({"path":file,"expectedSha256":sha256(b"original")}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(removed["bytesDeleted"], 8);
+        assert_eq!(
+            call(&agent, "fs_rmdir", json!({"path":dir})).await.unwrap()["removed"],
+            true
+        );
+        assert!(!dir.exists());
+    }
+
+    #[tokio::test]
+    async fn native_transfers_preserve_bytes_and_enforce_source_and_tree_guards() {
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let path = root.path();
+        std::fs::create_dir(path.join("source")).unwrap();
+        std::fs::write(path.join("source/data.bin"), [0, 4, 0xff, 3]).unwrap();
+        let agent = workspace(path, true);
+        let result = call(
+            &agent,
+            "fs_copy",
+            json!({"path":"source","destination":"limited","recursive":true,"maxTotalBytes":3}),
+        )
+        .await;
+        assert_eq!(result.unwrap_err().code(), "FILE_TOO_LARGE");
+        assert!(!path.join("limited").exists());
+        let result = call(
+            &agent,
+            "fs_copy",
+            json!({"path":"source","destination":"copied","recursive":true}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["filesCopied"], 1);
+        assert_eq!(result["bytesCopied"], 4);
+        let result=call(&agent,"fs_move",json!({"path":"copied/data.bin","destination":"moved.bin","expectedSha256":sha256(&[0,4,0xff,3])})).await.unwrap();
+        assert_eq!(result["movedAcrossVolume"], false);
+        assert_eq!(
+            std::fs::read(path.join("moved.bin")).unwrap(),
+            [0, 4, 0xff, 3]
+        );
+        assert!(!path.join("copied/data.bin").exists());
+        let result = call(
+            &agent,
+            "fs_move",
+            json!({"path":"source","destination":"renamed"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["isDirectory"], true);
+        assert!(path.join("renamed/data.bin").exists());
+    }
+
+    #[tokio::test]
+    async fn context_search_applies_globs_and_reports_line_context_and_sha() {
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let path = root.path();
+        std::fs::create_dir(path.join("ignore")).unwrap();
+        let content = "before\nWanted 123\nafter\n";
+        std::fs::write(path.join("sample.txt"), content).unwrap();
+        std::fs::write(path.join("ignore/skip.txt"), content).unwrap();
+        std::fs::write(path.join("skip.md"), content).unwrap();
+        let agent = workspace(path, false);
+        let result=call(&agent,"fs_search_context",json!({"path":path,"query":"wanted [0-9]+","useRegex":true,
+            "includeGlobs":["**/*.txt"],"excludeGlobs":["ignore/**"],"contextBefore":1,"contextAfter":1})).await.unwrap();
+        assert_eq!(result["matches"].as_array().unwrap().len(), 1);
+        let item = &result["matches"][0];
+        assert_eq!(item["relativePath"], "sample.txt");
+        assert_eq!(item["matchedText"], "Wanted 123");
+        assert_eq!(item["beforeLines"], json!(["before"]));
+        assert_eq!(item["afterLines"], json!(["after"]));
+        assert_eq!(item["sha256"], sha256(content.as_bytes()));
+    }
+
+    #[tokio::test]
+    async fn powershell_direct_execution_and_session_cancel_use_the_workspace_policy() {
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let path = root.path();
+        let script = json!({"workingDirectory":path,"script":"[Console]::WriteLine('kiểm tra')"});
+        let readonly = call(&workspace(path, false), "powershell_exec", script.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(json!(readonly)["code"], "WRITE_NOT_ALLOWED");
+        let agent = workspace(path, true);
+        let completed = match call(&agent, "powershell_exec", script).await {
+            Ok(value) => value,
+            Err(error)
+                if matches!(
+                    json!(error)["code"].as_str(),
+                    Some("ACCESS_DENIED" | "POWERSHELL_NOT_AVAILABLE")
+                ) =>
+            {
+                eprintln!(
+                    "PowerShell runtime fixture requires a non-elevated Windows process with PowerShell 7"
+                );
+                return;
+            }
+            Err(error) => panic!("{error:?}"),
+        };
+        assert_eq!(completed["success"], true, "{completed}");
+        assert_eq!(completed["stdout"].as_str().unwrap().trim(), "kiểm tra");
+        let started = call(
+            &agent,
+            "powershell_start",
+            json!({"workingDirectory":path,
+            "script":"[Console]::WriteLine('ready'); Start-Sleep -Seconds 45"}),
+        )
+        .await
+        .unwrap();
+        let args = json!({"sessionId":started["sessionId"]});
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let state = call(&agent, "powershell_status", args.clone())
+                .await
+                .unwrap();
+            if state["stdout"].as_str().unwrap().contains("ready") {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{state}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let cancelled = call(&agent, "powershell_cancel", args).await.unwrap();
+        assert_eq!(cancelled["state"], "cancelled");
+    }
+}

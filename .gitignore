@@ -41,3 +41,7 @@ mcp_types_dump.txt
 ab-cmdstart-test.log
 scripts/installer/payload/
 
+
+# Rust build outputs
+/target/
+/agentbridge.local.json

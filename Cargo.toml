@@ -1,0 +1,65 @@
+[package]
+name = "agentbridge-rust"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Native Windows MCP agent for AgentBridge"
+
+[[bin]]
+name = "agentbridge"
+path = "rust/main.rs"
+
+[dependencies]
+anyhow = "1"
+arboard = { version = "3.7", default-features = false }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
+png = "0.18"
+rand = "0.9"
+rmcp = { version = "3.12", default-features = false, features = ["client", "server", "transport-io", "transport-child-process", "base64", "transport-streamable-http-client-reqwest", "transport-streamable-http-server", "reqwest-native-tls"] }
+process-wrap = { version = "10", features = ["tokio1", "job-object"] }
+reqwest = { version = "0.13.2", default-features = false, features = ["json"] }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt", "signal", "sync", "time", "process"] }
+tokio-tungstenite = { version = "0.29", features = ["native-tls"] }
+futures-util = { version = "0.3", features = ["sink"] }
+url = "2.5"
+uuid = { version = "1", features = ["v4"] }
+zeroize = { version = "1", features = ["derive"] }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+embed-resource = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
