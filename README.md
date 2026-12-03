@@ -32,10 +32,24 @@ Get the HTTPS address of a running Shared Gateway from its operator. The example
 
 ### Connect the ChatGPT account
 
-- If your workspace offers **AgentBridge Shared**, install it and complete its OAuth sign-in.
-- To register your own connector, open **Plugins → + → Add custom MCP server** in ChatGPT, enter `https://bridge.example.com/mcp`, and choose **OAuth**. Use the OAuth client configuration provided by the Gateway operator. The operator registers any callback required for that connection. Connector creation and sharing depend on your account and workspace permissions. See the [ChatGPT custom MCP setup guide](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt).
+If **AgentBridge Shared** is already available in your workspace, install it and complete OAuth sign-in. Otherwise, create one custom connection for the Shared Gateway.
 
-The OAuth account determines which paired devices you see. A new ChatGPT account can use the existing pairings when it connects using the same OAuth identity.
+1. On ChatGPT web, open **Plugins → + → Add custom MCP server**.
+2. Enter **AgentBridge Shared** as the name. For **Connection**, use the public **Server URL** with `/mcp`, then choose **OAuth**.
+
+   | Setting | Value |
+   |---|---|
+   | Server URL | `https://bridge.example.com/mcp` |
+   | OAuth Client ID | The registered client ID supplied by your Shared Gateway operator |
+   | Token endpoint authentication | Use the method registered with your OAuth provider. Select **None** for a public PKCE client. |
+   | OAuth Client Secret | Leave blank for a public PKCE client. For a confidential client, enter the secret directly in ChatGPT. |
+   | Audience and scopes, if requested | Use the Gateway's API audience and the enabled scopes such as `files:read files:write dev:execute`. Pairing uses `dev:execute`. |
+
+3. Review the access warning, acknowledge it, and select **Create as a plugin**. If ChatGPT displays a redirect or callback URL that your OAuth provider has not registered, give the exact URL to the Gateway operator so they can add it to the OAuth client's allowed callbacks.
+4. Install the plugin and complete sign-in with the OAuth account you want to use. Open a ChatGPT Work conversation, type `@`, and select **AgentBridge Shared**.
+5. Ask **List my paired Windows devices**. The plugin uses `device_list`. If the list is empty, [pair the Windows computer](#pair-the-windows-computer) and ask again.
+
+The OAuth account determines which paired devices you see. A new ChatGPT account can use the existing pairings when it connects using the same OAuth identity. If **Add custom MCP server** is missing, check your account and workspace permissions. See the [ChatGPT custom MCP setup guide](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt).
 
 ### Pair the Windows computer
 
