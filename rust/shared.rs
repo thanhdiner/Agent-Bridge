@@ -3,6 +3,7 @@ use std::{
     env,
     net::SocketAddr,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -33,9 +34,9 @@ use zeroize::Zeroizing;
 
 use crate::{
     external::{self, MAX_SHARED_TOOLS, SHARED_COMMAND},
-    shared_agents::Agents,
-    shared_auth::{Auth, Claims, https_origin},
-    shared_store::{self, Owner, Store, valid_hex},
+    shared_agents::{Agents, same_tool_contract},
+    shared_auth::{Auth, Claims, RETRY_INTERVAL, SigningKeysUnavailable, https_origin},
+    shared_store::{self, DeviceAccess, Owner, Role, Store, valid_hex},
     tools::{Access, TOOLS},
 };
 
@@ -48,6 +49,16 @@ struct Gateway {
     auth: Auth,
     store: Mutex<Store>,
     agents: Agents,
+    setup_read_only: bool,
+    setup_access: std::path::PathBuf,
+}
+
+impl Gateway {
+    fn full_access_device(&self) -> Option<String> {
+        self.setup_read_only
+            .then(|| crate::setup::full_access_device(&self.setup_access))
+            .flatten()
+    }
 }
 
 pub async fn run() -> Result<()> {
@@ -74,20 +85,52 @@ pub async fn run() -> Result<()> {
     let store_path = env::var_os("SharedGateway__DeviceStorePath")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(shared_store::default_path);
-    let challenge = HeaderValue::from_str(&format!(
-        "Bearer realm=\"{resource}\", resource_metadata=\"{}\", scope=\"{}\"",
-        public.join(".well-known/oauth-protected-resource/mcp")?,
-        SCOPES.join(" ")
-    ))?;
+    let setup_read_only = env::var("AGENTBRIDGE_SETUP_READ_ONLY").as_deref() == Ok("1");
+    let challenge = oauth_challenge(&public, &resource, setup_read_only)?;
+    let store = Store::open(&store_path)?;
+    let listener = tokio::net::TcpListener::bind(bind).await?;
     let gateway = Arc::new(Gateway {
         auth: Auth::new(&issuer, &audience).await?,
         issuer,
         resource,
         challenge,
-        store: Mutex::new(Store::open(&store_path)?),
+        store: Mutex::new(store),
         agents: Agents::default(),
+        setup_read_only,
+        setup_access: store_path.with_file_name(crate::setup::FULL_ACCESS_FILE),
     });
 
+    let app = app(gateway, &public);
+    if let Some(path) = env::var_os("AGENTBRIDGE_SHARED_READY_FILE") {
+        let token = env::var("AGENTBRIDGE_SHARED_READY_TOKEN")?;
+        std::fs::write(path, token)?;
+    }
+    eprintln!(
+        "AgentBridge Rust Shared Gateway listening on http://{}",
+        listener.local_addr()?
+    );
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+fn oauth_challenge(
+    public: &url::Url,
+    resource: &str,
+    setup_read_only: bool,
+) -> Result<HeaderValue> {
+    let scopes = if setup_read_only {
+        crate::setup::FULL_SCOPES
+    } else {
+        &SCOPES
+    };
+    Ok(HeaderValue::from_str(&format!(
+        "Bearer realm=\"{resource}\", resource_metadata=\"{}\", scope=\"{}\"",
+        public.join(".well-known/oauth-protected-resource/mcp")?,
+        scopes.join(" ")
+    ))?)
+}
+
+fn app(gateway: Arc<Gateway>, public: &url::Url) -> Router {
     let http = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_json_response(true)
@@ -109,7 +152,7 @@ pub async fn run() -> Result<()> {
                 gateway.clone(),
                 require_oauth,
             ));
-    let app = Router::new()
+    Router::new()
         .route("/healthz", get(health))
         .route("/.well-known/oauth-protected-resource", get(metadata))
         .route("/.well-known/oauth-protected-resource/mcp", get(metadata))
@@ -119,17 +162,11 @@ pub async fn run() -> Result<()> {
             "/api/pairing/self",
             get(device_status).delete(revoke_device),
         )
+        .route("/api/pairing/catalog", get(device_catalog))
         .route("/hubs/agent", get(connect_agent))
         .layer(DefaultBodyLimit::max(4096))
         .with_state(gateway)
-        .merge(mcp_route);
-    let listener = tokio::net::TcpListener::bind(bind).await?;
-    eprintln!(
-        "AgentBridge Rust Shared Gateway listening on http://{}",
-        listener.local_addr()?
-    );
-    axum::serve(listener, app).await?;
-    Ok(())
+        .merge(mcp_route)
 }
 
 async fn health() -> Json<Value> {
@@ -139,8 +176,13 @@ async fn health() -> Json<Value> {
 }
 
 async fn metadata(State(gateway): State<Arc<Gateway>>) -> Json<Value> {
+    let scopes: &[&str] = if gateway.setup_read_only {
+        crate::setup::FULL_SCOPES
+    } else {
+        &SCOPES
+    };
     Json(
-        json!({"resource":gateway.resource,"authorization_servers":[gateway.issuer],"scopes_supported":SCOPES}),
+        json!({"resource":gateway.resource,"authorization_servers":[gateway.issuer],"scopes_supported":scopes}),
     )
 }
 
@@ -149,19 +191,79 @@ async fn require_oauth(
     mut request: Request,
     next: Next,
 ) -> Response {
-    if let Some(token) = bearer(request.headers())
-        && let Ok(claims) = gateway.auth.verify(token).await
-        && claims.owner().is_some()
-    {
-        request.headers_mut().remove(header::AUTHORIZATION);
-        request.extensions_mut().insert(claims);
-        return next.run(request).await;
-    }
+    let mut response = if let Some(token) = bearer(request.headers()) {
+        match gateway.auth.verify(token).await {
+            Ok(claims) if claims.owner().is_some() => {
+                request.headers_mut().remove(header::AUTHORIZATION);
+                request.extensions_mut().insert(claims);
+                next.run(request).await
+            }
+            Ok(_) => invalid_bearer(&gateway, "non_user_token"),
+            Err(error) if error.is::<SigningKeysUnavailable>() => {
+                log_access("signing_keys_unavailable");
+                let retry_after = HeaderValue::from(RETRY_INTERVAL.as_secs());
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(header::RETRY_AFTER, retry_after)],
+                )
+                    .into_response()
+            }
+            Err(error) => {
+                use jsonwebtoken::errors::ErrorKind;
+                let reason = match error
+                    .downcast_ref::<jsonwebtoken::errors::Error>()
+                    .map(jsonwebtoken::errors::Error::kind)
+                {
+                    Some(ErrorKind::ExpiredSignature) => "expired_token",
+                    Some(ErrorKind::InvalidIssuer) => "invalid_issuer",
+                    Some(ErrorKind::InvalidAudience) => "invalid_audience",
+                    _ => "invalid_token",
+                };
+                invalid_bearer(&gateway, reason)
+            }
+        }
+    } else {
+        log_access("missing_bearer");
+        (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, gateway.challenge.clone())],
+        )
+            .into_response()
+    };
+    // The list and tool results depend on the caller's account and current agent connection.
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    headers.append(header::VARY, HeaderValue::from_static("Authorization"));
+    response
+}
+
+fn invalid_bearer(gateway: &Gateway, reason: &'static str) -> Response {
+    log_access(reason);
+    let mut challenge = gateway.challenge.as_bytes().to_vec();
+    challenge.extend_from_slice(b", error=\"invalid_token\"");
+    let challenge = HeaderValue::from_bytes(&challenge).expect("validated OAuth challenge");
     (
         StatusCode::UNAUTHORIZED,
-        [(header::WWW_AUTHENTICATE, gateway.challenge.clone())],
+        [(header::WWW_AUTHENTICATE, challenge)],
     )
         .into_response()
+}
+
+fn log_access(reason: &'static str) {
+    // Fixed, internal reason codes only. Never record subjects, headers or credentials.
+    static LAST_LOG: Mutex<BTreeMap<&'static str, Instant>> = Mutex::new(BTreeMap::new());
+    let mut last = LAST_LOG.lock().unwrap();
+    if last
+        .get(reason)
+        .is_none_or(|time| time.elapsed() >= Duration::from_secs(60))
+    {
+        last.insert(reason, Instant::now());
+        drop(last);
+        eprintln!("Shared Gateway access: {reason}");
+    }
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
@@ -254,7 +356,7 @@ struct DeviceQuery {
     device_id: String,
 }
 
-fn device_id_valid(device_id: &str) -> bool {
+pub(crate) fn device_id_valid(device_id: &str) -> bool {
     device_id
         .strip_prefix("device-")
         .is_some_and(|hex| valid_hex(hex, 32))
@@ -282,6 +384,36 @@ async fn device_status(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     Json(json!({"online":gateway.agents.online(&device.device_id)})).into_response()
+}
+
+async fn device_catalog(
+    State(gateway): State<Arc<Gateway>>,
+    Query(device): Query<DeviceQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(token) = device_token(&headers, &device.device_id) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if !gateway
+        .store
+        .lock()
+        .unwrap()
+        .authenticates(&device.device_id, &token)
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let (online, mut external) = gateway.agents.catalog(&device.device_id);
+    let mut built_in: Vec<_> = built_in_tool_names().collect();
+    if gateway.setup_read_only && gateway.full_access_device().as_deref() != Some(&device.device_id)
+    {
+        built_in.retain(|name| *name == "fs_read");
+        external.clear();
+    }
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({"online":online, "builtIn":built_in, "external":external})),
+    )
+        .into_response()
 }
 
 async fn revoke_device(
@@ -315,7 +447,14 @@ async fn connect_agent(
 ) -> Response {
     let id = device.device_id;
     let Some(token) = device_token(&headers, &id) else {
-        return StatusCode::UNAUTHORIZED.into_response();
+        return (
+            StatusCode::UNAUTHORIZED,
+            [
+                ("agentbridge-agent-route", "1"),
+                ("cache-control", "no-store"),
+            ],
+        )
+            .into_response();
     };
     if !gateway.store.lock().unwrap().authenticates(&id, &token) {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -323,12 +462,15 @@ async fn connect_agent(
     ws.max_message_size(10 * 1024 * 1024)
         .max_frame_size(10 * 1024 * 1024)
         .on_upgrade(move |socket| async move {
-            let _ = gateway
+            if let Err(error) = gateway
                 .agents
                 .run(socket, id.clone(), || {
                     gateway.store.lock().unwrap().authenticates(&id, &token)
                 })
-                .await;
+                .await
+            {
+                eprintln!("Windows Agent session ended ({id}): {error:#}");
+            }
         })
 }
 
@@ -343,7 +485,7 @@ const DEVICE_TOOLS: [(&str, &str, Option<&str>); 5] = [
     ),
     (
         "device_list",
-        "Lists Windows devices paired to your account and their online status.",
+        "Lists Windows devices owned by or shared with your account and their online status.",
         None,
     ),
     (
@@ -363,6 +505,50 @@ const DEVICE_TOOLS: [(&str, &str, Option<&str>); 5] = [
     ),
 ];
 
+const ACCESS_TOOLS: [(&str, &str, &[&str]); 5] = [
+    (
+        "device_access_invite",
+        "Owner: create a one-time invitation for an existing device. Send the invite code privately to the intended recipient.",
+        &["deviceId", "role"],
+    ),
+    (
+        "device_access_claim",
+        "Recipient: claim an invitation, then send its invite ID and confirmation code privately to the owner who invited you.",
+        &["inviteCode"],
+    ),
+    (
+        "device_access_confirm",
+        "Owner: approve the account that claimed an invitation using the confirmation code received privately from that recipient.",
+        &["inviteId", "confirmationCode"],
+    ),
+    (
+        "device_access_list",
+        "Owner: list grants and pending invitations. Verify the claimed account before confirming an invitation.",
+        &["deviceId"],
+    ),
+    (
+        "device_access_revoke",
+        "Owner: revoke one account's grant without unpairing the device.",
+        &["deviceId", "grantId"],
+    ),
+];
+
+fn scope_for(access: Access) -> &'static str {
+    match access {
+        Access::Read => "files:read",
+        Access::Write => "files:write",
+        _ => "dev:execute",
+    }
+}
+
+pub fn built_in_tool_names() -> impl Iterator<Item = &'static str> {
+    DEVICE_TOOLS
+        .iter()
+        .map(|tool| tool.0)
+        .chain(ACCESS_TOOLS.iter().map(|tool| tool.0))
+        .chain(TOOLS.iter().map(|tool| tool.name))
+}
+
 impl ServerHandler for Bridge {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
@@ -375,28 +561,73 @@ impl ServerHandler for Bridge {
         _: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let native = TOOLS.iter().map(|tool| {
-            let mut schema = tool.schema();
-            schema
-                .get_mut("properties")
-                .unwrap()
-                .as_object_mut()
-                .unwrap()
-                .insert(
-                    "deviceId".into(),
-                    json!({"type":"string","description":"Optional paired Windows device ID."}),
-                );
-            Tool::new(tool.name, tool.description, schema).with_annotations(
-                ToolAnnotations::new()
-                    .read_only(tool.access.read_only())
-                    .destructive(
-                        matches!(tool.access, Access::Write | Access::DevWrite)
-                            || matches!(tool.name, "window_close" | "process_kill" | "app_close"),
-                    )
-                    .open_world(tool.open_world()),
-            )
-        });
-        let devices = DEVICE_TOOLS.iter().map(|&(name, description, argument)| {
+        let claims = claims(&context);
+        let owner = claims.and_then(Claims::owner);
+        let dev = claims.is_some_and(|claims| claims.allows("dev:execute"));
+        let setup = self.0.setup_read_only;
+        let full = self.0.full_access_device();
+        let (owns, delegated, role, sample) = owner
+            .as_ref()
+            .map(|owner| {
+                let store = self.0.store.lock().unwrap();
+                let mut owns = false;
+                let mut delegated = false;
+                let mut role = None;
+                let mut sample = false;
+                for device in store.devices(owner) {
+                    if let Some(access) = device.access(owner) {
+                        if !setup || full.as_deref() == Some(&device.device_id) {
+                            owns |= access.is_owner();
+                            delegated |= !access.is_owner();
+                            role = role.max(Some(access.role));
+                        } else {
+                            sample |= access.role.permits(Access::Read);
+                        }
+                    }
+                }
+                (owns, delegated, role, sample)
+            })
+            .unwrap_or_default();
+        let has_scope =
+            claims.is_some_and(|claims| SCOPES.iter().any(|scope| claims.allows(scope)));
+        let native = TOOLS
+            .iter()
+            .filter(|tool| {
+                (role.is_some_and(|role| role.permits(tool.access))
+                    || (sample && tool.name == "fs_read"))
+                    && claims.is_some_and(|claims| claims.allows(scope_for(tool.access)))
+            })
+            .map(|tool| {
+                let mut schema = tool.schema();
+                schema
+                    .get_mut("properties")
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .insert(
+                        "deviceId".into(),
+                        json!({"type":"string","description":"Optional paired Windows device ID."}),
+                    );
+                Tool::new(tool.name, tool.description, schema).with_annotations(
+                    ToolAnnotations::new()
+                        .read_only(tool.access.read_only())
+                        .destructive(
+                            matches!(tool.access, Access::Write | Access::DevWrite)
+                                || matches!(
+                                    tool.name,
+                                    "window_close" | "process_kill" | "app_close"
+                                ),
+                        )
+                        .open_world(tool.open_world()),
+                )
+            });
+        let devices = DEVICE_TOOLS.iter().filter(|(name, _, _)| match *name {
+            "device_pair" => if setup { claims.is_some_and(|claims| claims.allows("devices:pair")) } else { dev },
+            "device_status" => if setup { claims.is_some_and(|claims| claims.allows("files:read")) || role.is_some() } else { owner.is_some() },
+            "device_list" => (setup && claims.is_some_and(|claims| claims.allows("files:read"))) || (dev && (!setup || role.is_some())) || (has_scope && delegated),
+            "device_set_default" => (dev && (!setup || role.is_some())) || (has_scope && delegated),
+            _ => dev && owns,
+        }).map(|&(name, description, argument)| {
             let schema = match argument {
                 Some("deviceId") => json!({"type":"object","properties":{"deviceId":{"type":"string"}},"additionalProperties":false}),
                 Some(key) => json!({"type":"object","properties":{(key):{"type":"string"}},"required":[key],"additionalProperties":false}),
@@ -406,12 +637,28 @@ impl ServerHandler for Bridge {
                 .with_annotations(ToolAnnotations::new().read_only(matches!(name, "device_list" | "device_status"))
                     .destructive(name == "device_unpair").open_world(false))
         });
-        let mut tools: Vec<_> = devices.chain(native).collect();
-        if let Some(owner) = claims(&context)
-            .filter(|claims| claims.allows("dev:execute"))
-            .and_then(Claims::owner)
-        {
+        let sharing = ACCESS_TOOLS.iter().filter(|(name, _, _)| {
+            if *name == "device_access_claim" { has_scope && (!setup || full.is_some()) } else { dev && owns }
+        }).map(|&(name, description, keys)| {
+            let properties: Map<_, _> = keys.iter().map(|&key| {
+                let schema = if key == "role" {
+                    json!({"type":"string","enum":["read","write","develop"]})
+                } else {
+                    json!({"type":"string"})
+                };
+                (key.to_owned(), schema)
+            }).collect();
+            let schema = json!({"type":"object","properties":properties,"required":keys,"additionalProperties":false});
+            Tool::new(name, description, schema.as_object().unwrap().clone()).with_annotations(
+                ToolAnnotations::new().read_only(name == "device_access_list")
+                    .destructive(name == "device_access_revoke").open_world(false),
+            )
+        });
+        let mut tools: Vec<_> = devices.chain(sharing).chain(native).collect();
+        if let Some(owner) = owner.filter(|_| dev && (!setup || role.is_some())) {
             tools.extend(self.external_tools(&owner));
+        } else {
+            log_access("external_catalog_requires_dev_scope");
         }
         Ok(ListToolsResult::with_all_items(tools))
     }
@@ -431,6 +678,28 @@ impl ServerHandler for Bridge {
             .into());
         };
         let mut args = request.arguments.unwrap_or_default();
+        let setup = self.0.setup_read_only;
+        let full = self.0.full_access_device();
+        let dev = claims.allows("dev:execute");
+        let full_grant = full
+            .as_ref()
+            .and_then(|id| self.0.store.lock().unwrap().access(&owner, id));
+        if setup
+            && match request.name.as_ref() {
+                "device_pair" => !claims.allows("devices:pair"),
+                "device_list" | "device_status" => {
+                    !claims.allows("files:read") && full_grant.is_none()
+                }
+                name if full.is_none() => name != "fs_read",
+                _ => false,
+            }
+        {
+            return Ok(error(
+                "FORBIDDEN",
+                "This tool requires enrollment or local Full Access approval.",
+            )
+            .into());
+        }
         if request.name == "device_status" {
             if args.get("deviceId").is_some_and(|value| !value.is_string()) {
                 return Ok(error("INVALID_REQUEST", "deviceId must be a string.").into());
@@ -442,10 +711,68 @@ impl ServerHandler for Bridge {
             return Ok(result.into());
         }
         if DEVICE_TOOLS.iter().any(|entry| entry.0 == request.name) {
-            if !claims.allows("dev:execute") {
+            let member_operation =
+                matches!(request.name.as_ref(), "device_list" | "device_set_default")
+                    && SCOPES.iter().any(|scope| claims.allows(scope))
+                    && self.0.store.lock().unwrap().devices(&owner).any(|device| {
+                        (!setup || full.as_deref() == Some(&device.device_id))
+                            && device
+                                .access(&owner)
+                                .is_some_and(|access| !access.is_owner())
+                    });
+            let onboarding_tool =
+                setup && matches!(request.name.as_ref(), "device_pair" | "device_list");
+            if setup
+                && request.name == "device_unpair"
+                && args.get("pairedDeviceId").and_then(Value::as_str) != full.as_deref()
+            {
+                return Ok(error(
+                    "FORBIDDEN",
+                    "This device requires local Full Access approval.",
+                )
+                .into());
+            }
+            if setup && request.name == "device_set_default" && full_grant.is_none() {
+                return Ok(error(
+                    "FORBIDDEN",
+                    "This device requires local Full Access approval.",
+                )
+                .into());
+            }
+            if !onboarding_tool && !dev && !member_operation {
                 return Ok(error("FORBIDDEN", "Access denied. Required scope: dev:execute").into());
             }
-            return Ok(self.device_call(&owner, &request.name, &args).into());
+            return Ok(self
+                .device_call(&owner, &request.name, &args, !onboarding_tool && !dev)
+                .into());
+        }
+        if ACCESS_TOOLS.iter().any(|entry| entry.0 == request.name) {
+            let allowed = if request.name == "device_access_claim" {
+                SCOPES.iter().any(|scope| claims.allows(scope))
+            } else {
+                claims.allows("dev:execute")
+            };
+            let setup_allowed = !setup
+                || match request.name.as_ref() {
+                    "device_access_claim" => full.is_some(),
+                    "device_access_confirm" => {
+                        full_grant.as_ref().is_some_and(DeviceAccess::is_owner)
+                    }
+                    _ => {
+                        full_grant.as_ref().is_some_and(DeviceAccess::is_owner)
+                            && args.get("deviceId").and_then(Value::as_str) == full.as_deref()
+                    }
+                };
+            if !allowed || !setup_allowed {
+                return Ok(error(
+                    "FORBIDDEN",
+                    "OAuth scope or device approval does not allow this device access operation.",
+                )
+                .into());
+            }
+            return Ok(self
+                .access_call(&owner, &request.name, &args, full.as_deref())
+                .into());
         }
         let Some(tool) = TOOLS.iter().find(|tool| tool.name == request.name) else {
             if external::is_shared_name(&request.name) {
@@ -465,13 +792,7 @@ impl ServerHandler for Bridge {
             )
             .into());
         };
-        let scope = match tool.access {
-            Access::Read => "files:read",
-            Access::Write => "files:write",
-            Access::DesktopRead | Access::DesktopWrite | Access::DevRead | Access::DevWrite => {
-                "dev:execute"
-            }
-        };
+        let scope = scope_for(tool.access);
         if !claims.allows(scope) {
             return Ok(error(
                 "FORBIDDEN",
@@ -490,6 +811,22 @@ impl ServerHandler for Bridge {
             Ok(id) => id,
             Err((code, message)) => return Ok(error(code, message).into()),
         };
+        let sample =
+            crate::setup::permits_sample(tool.command, args.get("path").and_then(Value::as_str));
+        if setup && !sample && full.as_deref() != Some(&id) {
+            return Ok(error(
+                "FORBIDDEN",
+                "This device requires local Full Access approval.",
+            )
+            .into());
+        }
+        let Some(authorize) = self.dispatch_authorization(&owner, &id, tool.access, !sample) else {
+            return Ok(error(
+                "FORBIDDEN",
+                "Your grant does not allow this tool on the selected device.",
+            )
+            .into());
+        };
         if tool.name == "screen_double_click" {
             args.insert("clickCount".into(), json!(2));
         }
@@ -501,7 +838,7 @@ impl ServerHandler for Bridge {
         args.insert("deviceId".into(), json!(&id));
         let result = tokio::select! {
             _ = context.ct.cancelled() => error("COMMAND_CANCELLED","MCP client cancelled the call."),
-            result = self.0.agents.invoke(&id, Value::Object(args)) => match result {
+            result = self.0.agents.invoke_checked(&id, Value::Object(args), None, Some(authorize)) => match result {
                 Ok(response) if response["success"] == true => success(response["data"].clone()),
                 Ok(response) => CallToolResult::structured_error(response.get("error").cloned().unwrap_or_default()),
                 Err(error_value) => error("DEVICE_UNAVAILABLE",error_value.to_string()),
@@ -520,21 +857,84 @@ fn claims(context: &RequestContext<RoleServer>) -> Option<&Claims> {
 }
 
 impl Bridge {
-    fn external_tools(&self, owner: &Owner) -> Vec<Tool> {
-        if let Ok(id) = self.select(owner, None) {
-            return self.0.agents.external_tools(&id);
+    fn dispatch_authorization(
+        &self,
+        owner: &Owner,
+        id: &str,
+        access: Access,
+        require_full: bool,
+    ) -> Option<Box<dyn FnOnce() -> bool + Send>> {
+        if require_full
+            && self.0.setup_read_only
+            && self.0.full_access_device().as_deref() != Some(id)
+        {
+            return None;
         }
+        let grant: DeviceAccess = self.0.store.lock().unwrap().access(owner, id)?;
+        if !grant.role.permits(access) {
+            return None;
+        }
+        let gateway = Arc::downgrade(&self.0);
+        let owner = owner.clone();
+        let id = id.to_owned();
+        // A revoked or replaced grant cannot authorize a command already queued.
+        Some(Box::new(move || {
+            gateway.upgrade().is_some_and(|gateway| {
+                (!require_full
+                    || !gateway.setup_read_only
+                    || gateway.full_access_device().as_deref() == Some(&id))
+                    && gateway.store.lock().unwrap().access(&owner, &id).as_ref() == Some(&grant)
+            })
+        }))
+    }
+
+    fn external_tools(&self, owner: &Owner) -> Vec<Tool> {
+        let default = self.select(owner, None).ok();
+        let full = self.0.full_access_device();
+        let allowed_device = |id: &str| !self.0.setup_read_only || full.as_deref() == Some(id);
         let store = self.0.store.lock().unwrap();
-        let mut tools = BTreeMap::new();
-        for device in store.devices(owner) {
+        let mut tools = BTreeMap::<_, Option<Tool>>::new();
+        // Seed the selected device's contracts. Other devices may add names, but
+        // may not replace the selected definition with a conflicting schema.
+        let selected: BTreeMap<_, _> = default
+            .filter(|id| {
+                allowed_device(id)
+                    && store
+                        .access(owner, id)
+                        .is_some_and(|access| access.role == Role::Develop)
+            })
+            .into_iter()
+            .flat_map(|id| self.0.agents.external_tools(&id))
+            .map(|tool| (tool.name.clone(), tool))
+            .collect();
+        for device in store.devices(owner).filter(|device| {
+            allowed_device(&device.device_id)
+                && device
+                    .access(owner)
+                    .is_some_and(|access| access.role == Role::Develop)
+        }) {
             for tool in self.0.agents.external_tools(&device.device_id) {
-                tools.entry(tool.name.clone()).or_insert(tool);
-                if tools.len() >= MAX_SHARED_TOOLS {
-                    return tools.into_values().collect();
+                if selected.contains_key(&tool.name) {
+                    continue;
                 }
+                tools
+                    .entry(tool.name.clone())
+                    .and_modify(|entry| {
+                        if entry
+                            .as_ref()
+                            .is_some_and(|first| !same_tool_contract(first, &tool))
+                        {
+                            *entry = None;
+                        }
+                    })
+                    .or_insert(Some(tool));
             }
         }
-        tools.into_values().collect()
+        selected
+            .into_values()
+            .chain(tools.into_values().flatten())
+            .take(MAX_SHARED_TOOLS)
+            .collect()
     }
 
     async fn call_external(
@@ -552,6 +952,26 @@ impl Bridge {
             Ok(id) => id,
             Err((code, message)) => return error(code, message),
         };
+        let Some(authorize) = self.dispatch_authorization(owner, &id, Access::DevWrite, true)
+        else {
+            return error(
+                "FORBIDDEN",
+                "External tools require develop access on the selected device.",
+            );
+        };
+        if !self.0.agents.online(&id) {
+            return error("DEVICE_UNAVAILABLE", "Windows Agent is offline");
+        }
+        let Some(expected_tool) = self
+            .external_tools(owner)
+            .into_iter()
+            .find(|tool| tool.name == name)
+        else {
+            return error(
+                "INVALID_REQUEST",
+                "This tool has no shared definition. Select a default device and refresh tools/list.",
+            );
+        };
         let command = json!({
             "commandId":Uuid::new_v4().to_string(),
             "commandType":SHARED_COMMAND,
@@ -561,7 +981,7 @@ impl Bridge {
         });
         tokio::select! {
             _ = context.ct.cancelled() => error("COMMAND_CANCELLED", "MCP client cancelled the call."),
-            result = self.0.agents.invoke(&id, command) => match result {
+            result = self.0.agents.invoke_checked(&id, command, Some(expected_tool), Some(authorize)) => match result {
                 Ok(mut response) if response["success"] == true => {
                     serde_json::from_value(response["data"].take()).unwrap_or_else(|_| {
                         error("INVALID_AGENT_RESULT", "The Windows Agent returned an invalid external tool result.")
@@ -573,21 +993,139 @@ impl Bridge {
         }
     }
 
-    fn device_call(&self, owner: &Owner, tool: &str, args: &Map<String, Value>) -> CallToolResult {
+    fn access_call(
+        &self,
+        owner: &Owner,
+        name: &str,
+        args: &Map<String, Value>,
+        approved_device: Option<&str>,
+    ) -> CallToolResult {
+        let Some((_, _, keys)) = ACCESS_TOOLS.iter().find(|entry| entry.0 == name) else {
+            return error("UNKNOWN_TOOL", "Unknown device access operation.");
+        };
+        if args.len() != keys.len()
+            || keys.iter().any(|key| {
+                args.get(*key)
+                    .and_then(Value::as_str)
+                    .is_none_or(|value| value.is_empty() || value.len() > 64)
+            })
+        {
+            return error(
+                "INVALID_REQUEST",
+                "Supply the required device access arguments.",
+            );
+        }
+        let arg = |key: &str| args[key].as_str().unwrap();
+        let mut store = self.0.store.lock().unwrap();
+        let unavailable = || {
+            error(
+                "INVITATION_UNAVAILABLE",
+                "The device access invitation is unavailable.",
+            )
+        };
+        let not_found = || {
+            error(
+                "DEVICE_NOT_FOUND",
+                "No device with that ID is owned by this account.",
+            )
+        };
+        let store_error = || {
+            error(
+                "INTERNAL_ERROR",
+                "The device access store could not be updated.",
+            )
+        };
+        match name {
+            "device_access_invite" => {
+                let Ok(role) = serde_json::from_value::<Role>(args["role"].clone()) else {
+                    return error("INVALID_REQUEST", "Role must be read, write, or develop.");
+                };
+                if store.grants(owner, arg("deviceId")).is_none() {
+                    return not_found();
+                }
+                match store.invite(owner, arg("deviceId"), role) {
+                    Some((id, code, lifetime)) => success(
+                        json!({"inviteId":id,"inviteCode":code,"expiresInSeconds":lifetime}),
+                    ),
+                    None => error(
+                        "INVITATION_LIMIT",
+                        "This device has reached its invitation or grant limit.",
+                    ),
+                }
+            }
+            "device_access_claim" => {
+                let code = arg("inviteCode");
+                if !valid_hex(code, 32) {
+                    return unavailable();
+                }
+                match store.claim_invite(owner, code) {
+                    Some((id, code)) => success(json!({"inviteId":id,"confirmationCode":code})),
+                    None => unavailable(),
+                }
+            }
+            "device_access_confirm" => {
+                let code = arg("confirmationCode");
+                if !valid_hex(code, 32) {
+                    return unavailable();
+                }
+                match store.confirm_invite(owner, arg("inviteId"), code, approved_device) {
+                    Ok(Some(grant)) => success(json!(grant)),
+                    Ok(None) => unavailable(),
+                    Err(_) => store_error(),
+                }
+            }
+            "device_access_list" => {
+                let id = arg("deviceId");
+                let (Some(grants), Some(pending)) =
+                    (store.grants(owner, id), store.pending_invites(owner, id))
+                else {
+                    return not_found();
+                };
+                success(json!({"grants":grants,"pendingInvitations":pending}))
+            }
+            "device_access_revoke" => {
+                match store.revoke_grant(owner, arg("deviceId"), arg("grantId")) {
+                    Ok(true) => message("Device access revoked."),
+                    Ok(false) => error(
+                        "GRANT_NOT_FOUND",
+                        "No matching grant on a device owned by this account.",
+                    ),
+                    Err(_) => store_error(),
+                }
+            }
+            _ => error("UNKNOWN_TOOL", "Unknown device access operation."),
+        }
+    }
+
+    fn device_call(
+        &self,
+        owner: &Owner,
+        tool: &str,
+        args: &Map<String, Value>,
+        delegated_only: bool,
+    ) -> CallToolResult {
         let mut store = self.0.store.lock().unwrap();
         match tool {
             "device_list" => {
                 let preferred = store.preferred(owner);
                 let devices = store
                     .devices(owner)
-                    .map(|device| {
-                        json!({
+                    .filter_map(|device| {
+                        let access = device.access(owner)?;
+                        if delegated_only && access.is_owner() {
+                            return None;
+                        }
+                        Some(json!({
                             "deviceId":device.device_id,"name":device.device_name,
                             "online":self.0.agents.online(&device.device_id),
                             "isDefault":preferred == Some(device.device_id.as_str()),
-                        })
+                            "accessRole":access.role,"isOwner":access.is_owner(),
+                        }))
                     })
                     .collect::<Vec<_>>();
+                if devices.is_empty() {
+                    log_access("no_devices_paired_to_caller");
+                }
                 CallToolResult::success(vec![ContentBlock::text(json!(devices).to_string())])
             }
             "device_pair" => {
@@ -611,6 +1149,16 @@ impl Bridge {
                 let Some(id) = args.get("pairedDeviceId").and_then(Value::as_str) else {
                     return error("INVALID_REQUEST", "pairedDeviceId is required.");
                 };
+                if delegated_only
+                    && !store
+                        .access(owner, id)
+                        .is_some_and(|access| !access.is_owner())
+                {
+                    return error(
+                        "DEVICE_NOT_FOUND",
+                        "No device with that ID is shared with this account.",
+                    );
+                }
                 let unpair = tool == "device_unpair";
                 let outcome = if unpair {
                     store.revoke(owner, id)
@@ -640,18 +1188,33 @@ impl Bridge {
         requested: Option<&str>,
     ) -> Result<String, (&'static str, &'static str)> {
         let store = self.0.store.lock().unwrap();
-        let devices = store.devices(owner);
         if let Some(id) = requested
             .map(str::trim)
             .filter(|id| !id.is_empty() && !id.eq_ignore_ascii_case("default"))
         {
-            if !devices.into_iter().any(|device| device.device_id == id) {
+            if store.access(owner, id).is_none() {
+                let reason = if !device_id_valid(id) {
+                    "explicit_device_id_invalid_format"
+                } else if store.contains_device(id) {
+                    "explicit_device_id_denied_for_caller"
+                } else {
+                    "explicit_device_id_not_in_store"
+                };
+                drop(store);
+                log_access(reason);
                 return Err((
                     "DEVICE_NOT_FOUND",
                     "No device with that ID is paired to this account.",
                 ));
             }
             return Ok(id.to_owned());
+        }
+        let mut devices = store.devices(owner).peekable();
+        if devices.peek().is_none() {
+            return Err((
+                "NO_PAIRED_DEVICE",
+                "No Windows device is paired to the current OAuth account. In AgentBridge Shared, select the account that paired the device.",
+            ));
         }
         let preferred = store.preferred(owner);
         if let Some(id) = preferred.filter(|id| self.0.agents.online(id)) {
@@ -693,4 +1256,1369 @@ fn error(code: &str, text: impl Into<String>) -> CallToolResult {
     let mut result = CallToolResult::structured_error(json!({"code":code,"message":text}));
     result.content = vec![ContentBlock::text(format!("Error [{code}]: {text}"))];
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::{
+        net::{TcpListener, TcpStream},
+        task::JoinHandle,
+        time::{sleep, timeout},
+    };
+    use tokio_tungstenite::{
+        MaybeTlsStream, WebSocketStream, connect_async,
+        tungstenite::{Message, client::IntoClientRequest},
+    };
+
+    use crate::shared_auth::tests::Issuer;
+
+    use super::*;
+
+    type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+    const PROTOCOL: &str = "2025-11-25";
+
+    struct TestGateway {
+        base: String,
+        http: reqwest::Client,
+        server: JoinHandle<()>,
+        store_dir: Arc<tempfile::TempDir>,
+    }
+
+    impl Drop for TestGateway {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    impl TestGateway {
+        async fn start(issuer: &Issuer) -> Result<Self> {
+            Self::start_with_store(issuer, Arc::new(tempfile::tempdir()?)).await
+        }
+
+        async fn start_with_store(
+            issuer: &Issuer,
+            store_dir: Arc<tempfile::TempDir>,
+        ) -> Result<Self> {
+            Self::start_with_policy(issuer, store_dir, false).await
+        }
+
+        async fn start_with_policy(
+            issuer: &Issuer,
+            store_dir: Arc<tempfile::TempDir>,
+            setup_read_only: bool,
+        ) -> Result<Self> {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let base = format!("http://{}", listener.local_addr()?);
+            let public = https_origin("https://agentbridge.test/")?;
+            let resource = public.join("mcp")?.to_string();
+            let challenge = oauth_challenge(&public, &resource, setup_read_only)?;
+            let state = Arc::new(Gateway {
+                issuer: issuer.url().into(),
+                resource,
+                challenge,
+                auth: issuer.auth().await?,
+                store: Mutex::new(Store::open(&store_dir.path().join("devices.json"))?),
+                agents: Agents::default(),
+                setup_read_only,
+                setup_access: store_dir.path().join(crate::setup::FULL_ACCESS_FILE),
+            });
+            let app = app(state, &public);
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let http = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(5))
+                .build()?;
+            Ok(Self {
+                base,
+                http,
+                server,
+                store_dir,
+            })
+        }
+
+        async fn pair(&self, mcp: &Mcp, name: &str, credential: &str) -> Result<String> {
+            let pending: Value = self
+                .http
+                .post(format!("{}/api/pairing/start", self.base))
+                .json(&json!({"deviceName":name,"deviceToken":credential}))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let claim = mcp
+                .call("device_pair", json!({"code":pending["code"]}))
+                .await?;
+            let confirmation = claim["content"][0]["text"]
+                .as_str()
+                .context("missing confirmation")?
+                .split_whitespace()
+                .last()
+                .context("empty confirmation")?;
+            assert!(valid_hex(confirmation, 16), "{claim}");
+            let result = self
+                .http
+                .post(format!("{}/api/pairing/confirm", self.base))
+                .json(
+                    &json!({"deviceId":pending["deviceId"],"code":pending["code"],
+                    "confirmationCode":confirmation,"deviceToken":credential}),
+                )
+                .send()
+                .await?;
+            assert_eq!(result.status(), StatusCode::NO_CONTENT);
+            Ok(pending["deviceId"]
+                .as_str()
+                .context("missing device ID")?
+                .into())
+        }
+
+        async fn socket(
+            &self,
+            id: &str,
+            credential: &str,
+        ) -> Result<Socket, tokio_tungstenite::tungstenite::Error> {
+            let address = self.base.replacen("http://", "ws://", 1);
+            let mut request =
+                format!("{address}/hubs/agent?deviceId={id}").into_client_request()?;
+            request.headers_mut().insert(
+                header::AUTHORIZATION,
+                format!("Bearer {credential}").parse().unwrap(),
+            );
+            connect_async(request).await.map(|(socket, _)| socket)
+        }
+
+        async fn agent(&self, id: &str, credential: &str, catalog: Value) -> Result<Socket> {
+            let mut socket = self.socket(id, credential).await?;
+            send(&mut socket, json!({"protocol":"json","version":1})).await?;
+            assert_eq!(next(&mut socket).await?["agentBridgeExternalCatalog"], 1);
+            let names: Vec<_> = catalog
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["name"].clone())
+                .collect();
+            send(
+                &mut socket,
+                json!({"type":1,"target":"UpdateExternalCatalog","arguments":[catalog]}),
+            )
+            .await?;
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    let snapshot = self
+                        .device_get("catalog", id, credential)
+                        .await?
+                        .json::<Value>()
+                        .await?;
+                    let actual = snapshot["external"].as_array().context("missing catalog")?;
+                    if snapshot["online"] == true
+                        && actual.len() == names.len()
+                        && names.iter().all(|name| actual.contains(name))
+                    {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await??;
+            Ok(socket)
+        }
+
+        async fn device_get(
+            &self,
+            route: &str,
+            id: &str,
+            credential: &str,
+        ) -> Result<reqwest::Response> {
+            Ok(self
+                .http
+                .get(format!("{}/api/pairing/{route}?deviceId={id}", self.base))
+                .bearer_auth(credential)
+                .send()
+                .await?)
+        }
+    }
+
+    struct Mcp {
+        http: reqwest::Client,
+        url: String,
+        token: String,
+    }
+
+    impl Mcp {
+        async fn open(gateway: &TestGateway, token: String) -> Result<Self> {
+            let mcp = Self::with_token(gateway, token);
+            let init = mcp.post(json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
+                "protocolVersion":PROTOCOL,"capabilities":{},"clientInfo":{"name":"test","version":"1"}
+            }})).await?.error_for_status()?;
+            assert_eq!(
+                init.json::<Value>().await?["result"]["serverInfo"]["name"],
+                "AgentBridge Rust Shared"
+            );
+            assert_eq!(
+                mcp.post(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+                    .await?
+                    .status(),
+                StatusCode::ACCEPTED
+            );
+            Ok(mcp)
+        }
+
+        fn with_token(gateway: &TestGateway, token: String) -> Self {
+            Self {
+                http: gateway.http.clone(),
+                url: format!("{}/mcp", gateway.base),
+                token,
+            }
+        }
+
+        async fn post(&self, message: Value) -> Result<reqwest::Response> {
+            let request = self
+                .http
+                .post(&self.url)
+                .bearer_auth(&self.token)
+                .header(header::ACCEPT, "application/json, text/event-stream")
+                .header("mcp-protocol-version", PROTOCOL);
+            Ok(request.json(&message).send().await?)
+        }
+
+        async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
+            let reply: Value = self
+                .post(json!({"jsonrpc":"2.0","id":Uuid::new_v4().to_string(),"method":method,"params":params}))
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            reply
+                .get("result")
+                .cloned()
+                .with_context(|| format!("{method} failed: {reply}"))
+        }
+
+        async fn list(&self) -> Result<Value> {
+            self.rpc("tools/list", json!({})).await
+        }
+
+        async fn call(&self, name: &str, args: Value) -> Result<Value> {
+            self.rpc("tools/call", json!({"name":name,"arguments":args}))
+                .await
+        }
+
+        async fn devices(&self) -> Result<Value> {
+            let result = self.call("device_list", json!({})).await?;
+            Ok(serde_json::from_str(
+                result["content"][0]["text"]
+                    .as_str()
+                    .context("missing device list")?,
+            )?)
+        }
+    }
+
+    async fn send(socket: &mut Socket, value: Value) -> Result<()> {
+        socket
+            .send(Message::Text(format!("{value}\x1e").into()))
+            .await?;
+        Ok(())
+    }
+
+    async fn next(socket: &mut Socket) -> Result<Value> {
+        timeout(Duration::from_secs(3), async {
+            loop {
+                let frame = socket.next().await.context("socket closed")??;
+                if let Message::Text(text) = frame {
+                    let value: Value = serde_json::from_str(text.trim_end_matches('\x1e'))?;
+                    if value["type"] != 6 {
+                        return Ok(value);
+                    }
+                    send(socket, json!({"type":6})).await?;
+                }
+            }
+        })
+        .await?
+    }
+
+    fn definition(name: &str, arg: &str) -> Value {
+        json!({"name":name,"inputSchema":{
+            "type":"object","properties":{(arg):{"type":"string"}},
+            "required":[arg],"additionalProperties":false
+        }})
+    }
+
+    fn listed<'a>(catalog: &'a Value, name: &str) -> Option<&'a Value> {
+        catalog["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == name)
+    }
+
+    async fn complete(socket: &mut Socket, tool: &str, id: &str, args: Value) -> Result<String> {
+        let message = next(socket).await?;
+        assert_eq!(message["target"], "ReceiveCommand");
+        let command = &message["arguments"][0];
+        assert_eq!(command["deviceId"], id);
+        assert_eq!(command["toolName"], tool);
+        assert_eq!(command["arguments"], args);
+        let command_id = command["commandId"].as_str().context("missing commandId")?;
+        send(socket, json!({"type":1,"target":"SubmitResult","arguments":[{
+            "commandId":command_id,"success":true,"data":{
+                "content":[{"type":"text","text":"loopback agent reply"}],"structuredContent":{"deviceId":id}
+            }
+        }]})).await?;
+        Ok(command_id.into())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated default Full Pack install in AGENTBRIDGE_TEST_EXTERNAL_ROOT"]
+    async fn installed_full_pack_matches_shared_baseline_and_dispatches_real_providers()
+    -> Result<()> {
+        let root = std::path::PathBuf::from(
+            std::env::var_os("AGENTBRIDGE_TEST_EXTERNAL_ROOT")
+                .context("Set AGENTBRIDGE_TEST_EXTERNAL_ROOT")?,
+        );
+        let config: crate::Config = serde_json::from_slice(&std::fs::read(
+            root.parent()
+                .context("Missing profile directory")?
+                .join("config.json"),
+        )?)?;
+        let host = external::Host::with_root(&config.external_mcp, &[], &root);
+        let tools =
+            crate::gateway::external_tools(&host, config.gateway.external_tool_allowlist()).await;
+        let baseline: std::collections::BTreeSet<_> =
+            include_str!("../tests/rust-shared-baseline.txt")
+                .lines()
+                .collect();
+        assert_eq!(baseline.len(), 181);
+        assert_eq!(
+            tools.len(),
+            87,
+            "{:?}",
+            tools.iter().map(|tool| &tool.name).collect::<Vec<_>>()
+        );
+
+        let issuer = Issuer::start().await?;
+        let gateway =
+            TestGateway::start_with_policy(&issuer, Arc::new(tempfile::tempdir()?), true).await?;
+        let token = issuer.token_with(
+            "owner",
+            "original",
+            json!({"scope":"devices:pair files:read files:write dev:execute"}),
+        )?;
+        let mcp = Mcp::open(&gateway, token).await?;
+        let credential = "a".repeat(64);
+        let id = gateway.pair(&mcp, "Full Pack fixture", &credential).await?;
+        std::fs::write(
+            gateway
+                .store_dir
+                .path()
+                .join(crate::setup::FULL_ACCESS_FILE),
+            &id,
+        )?;
+        let mut socket = gateway
+            .agent(&id, &credential, serde_json::to_value(&tools)?)
+            .await?;
+        let catalog = mcp.list().await?;
+        let actual: std::collections::BTreeSet<_> = catalog["tools"]
+            .as_array()
+            .context("Missing tools/list")?
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert_eq!(actual, baseline);
+        eprintln!("Shared tools/list definitions matched 181 baseline names");
+
+        for (tool, args) in [
+            ("chrome-devtools.list_pages", json!({})),
+            ("playwright.browser_tabs", json!({"action":"list"})),
+            ("memory.read_graph", json!({})),
+            (
+                "sequential-thinking.sequentialthinking",
+                json!({
+                    "thought":"Temporary installer verification", "nextThoughtNeeded":false, "thoughtNumber":1,"totalThoughts":1
+                }),
+            ),
+        ] {
+            let dispatch = async {
+                let message = next(&mut socket).await?;
+                let command = &message["arguments"][0];
+                assert_eq!(message["target"], "ReceiveCommand");
+                assert_eq!(command["toolName"], tool);
+                let arguments = command["arguments"]
+                    .as_object()
+                    .cloned()
+                    .context("Expected tool arguments")?;
+                let reply = host
+                    .call(CallToolRequestParams::new(tool).with_arguments(arguments))
+                    .await?;
+                let rmcp::model::CallToolResponse::Complete(result) = reply else {
+                    anyhow::bail!("Unexpected pending response for {tool}");
+                };
+                assert_ne!(result.is_error, Some(true), "{tool}: {:?}", result.content);
+                send(
+                    &mut socket,
+                    json!({"type":1,"target":"SubmitResult","arguments":[{
+                        "commandId":command["commandId"], "success":true, "data": result
+                    }]}),
+                )
+                .await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (reply, sent) = tokio::join!(mcp.call(tool, args), dispatch);
+            sent?;
+            assert_ne!(reply?["isError"], true, "{tool}");
+            eprintln!("{tool}: OK");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shared_gateway_pairs_calls_reconnects_and_revokes_over_loopback() -> Result<()> {
+        let issuer = Issuer::start().await?;
+        let gateway = TestGateway::start(&issuer).await?;
+        let probe = format!(
+            "{}/hubs/agent?deviceId={}",
+            gateway.base.replacen("http://", "ws://", 1),
+            "startup-probe"
+        );
+        let Err(tokio_tungstenite::tungstenite::Error::Http(rejection)) =
+            connect_async(probe).await
+        else {
+            panic!("Readiness probe requires a rejected upgrade");
+        };
+        assert_eq!(rejection.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(rejection.headers()["agentbridge-agent-route"], "1");
+        assert_eq!(rejection.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            gateway
+                .http
+                .post(format!("{}/mcp", gateway.base))
+                .send()
+                .await?
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let mcp = Mcp::open(&gateway, issuer.token("owner", "original")?).await?;
+        let other = Mcp::open(&gateway, issuer.token("other", "original")?).await?;
+        let credential = "a".repeat(64);
+        let id = gateway.pair(&mcp, "local agent", &credential).await?;
+        let catalog = json!([definition("fetch-mcp.fetch", "url")]);
+        let mut socket = gateway.agent(&id, &credential, catalog.clone()).await?;
+        assert!(listed(&mcp.list().await?, "fetch-mcp.fetch").is_some());
+        assert!(listed(&other.list().await?, "fetch-mcp.fetch").is_none());
+        assert_eq!(
+            other
+                .call("fetch-mcp.fetch", json!({"deviceId":id,"url":"local"}))
+                .await?["structuredContent"]["code"],
+            "DEVICE_NOT_FOUND"
+        );
+
+        let args = json!({"url":"local"});
+        let (reply, first) = tokio::join!(
+            mcp.call("fetch-mcp.fetch", args.clone()),
+            complete(&mut socket, "fetch-mcp.fetch", &id, args.clone()),
+        );
+        assert_eq!(reply?["structuredContent"]["deviceId"], id);
+        let first = first?;
+
+        let (reply, stopped) = tokio::join!(mcp.call("fetch-mcp.fetch", args.clone()), async {
+            let message = next(&mut socket).await?;
+            assert_eq!(message["target"], "ReceiveCommand");
+            let dispatched = message["arguments"][0]["commandId"]
+                .as_str()
+                .context("missing command ID")?
+                .to_owned();
+            send(&mut socket, json!({"type":7})).await?;
+            Ok::<_, anyhow::Error>(dispatched)
+        });
+        assert_eq!(reply?["structuredContent"]["code"], "DEVICE_UNAVAILABLE");
+        let stopped = stopped?;
+        drop(socket);
+
+        let mut replacement = gateway.agent(&id, &credential, catalog).await?;
+        let (reply, second) = tokio::join!(
+            mcp.call("fetch-mcp.fetch", args.clone()),
+            complete(&mut replacement, "fetch-mcp.fetch", &id, args),
+        );
+        assert_eq!(reply?["structuredContent"]["deviceId"], id);
+        let second = second?;
+        assert_ne!(second, first);
+        assert_ne!(second, stopped);
+
+        let revoke = mcp
+            .call("device_unpair", json!({"pairedDeviceId":id}))
+            .await?;
+        assert_eq!(revoke["content"][0]["text"], "Windows device unpaired.");
+        assert!(listed(&mcp.list().await?, "fetch-mcp.fetch").is_none());
+        assert_eq!(
+            gateway.device_get("self", &id, &credential).await?.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(matches!(
+            gateway.socket(&id, &credential).await,
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status() == StatusCode::UNAUTHORIZED
+        ));
+        assert_eq!(
+            mcp.call("fetch-mcp.fetch", json!({"deviceId":id,"url":"local"}))
+                .await?["structuredContent"]["code"],
+            "DEVICE_NOT_FOUND"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn setup_enrollment_and_sample_read_do_not_enable_privileged_tools() -> Result<()> {
+        let issuer = Issuer::start().await?;
+        let gateway =
+            TestGateway::start_with_policy(&issuer, Arc::new(tempfile::tempdir()?), true).await?;
+        let enrollment = Mcp::open(
+            &gateway,
+            issuer.token_with("owner", "original", json!({"scope":"devices:pair"}))?,
+        )
+        .await?;
+        let read = Mcp::open(
+            &gateway,
+            issuer.token_with("owner", "original", json!({"scope":"files:read"}))?,
+        )
+        .await?;
+        let privileged = Mcp::open(
+            &gateway,
+            issuer.token_with(
+                "owner",
+                "original",
+                json!({"scope":"files:read files:write dev:execute"}),
+            )?,
+        )
+        .await?;
+        assert!(listed(&enrollment.list().await?, "device_pair").is_some());
+        assert!(listed(&read.list().await?, "device_pair").is_none());
+        assert_eq!(
+            read.call("device_pair", json!({"code":"1234567890000000"}))
+                .await?["structuredContent"]["code"],
+            "FORBIDDEN"
+        );
+        let credential = "b".repeat(64);
+        let id = gateway
+            .pair(&enrollment, "Setup device", &credential)
+            .await?;
+        let mut socket = gateway.agent(&id, &credential, json!([])).await?;
+        let list = read.list().await?;
+        assert!(listed(&list, "fs_read").is_some());
+        assert!(listed(&list, "device_list").is_some());
+        assert_eq!(read.devices().await?[0]["online"], true);
+        assert_eq!(
+            enrollment
+                .call("fs_read", json!({"path":"hello.txt"}))
+                .await?["structuredContent"]["code"],
+            "FORBIDDEN"
+        );
+        for command in [
+            "fs_write",
+            "window_list",
+            "powershell_exec",
+            "fetch-mcp.fetch",
+        ] {
+            assert!(
+                listed(&privileged.list().await?, command).is_none(),
+                "{command}"
+            );
+            assert_eq!(
+                privileged.call(command, json!({})).await?["structuredContent"]["code"],
+                "FORBIDDEN"
+            );
+        }
+        for path in ["C:/hello.txt", "../hello.txt", "not-the-sample.txt"] {
+            assert_eq!(
+                read.call("fs_read", json!({"path":path})).await?["structuredContent"]["code"],
+                "FORBIDDEN"
+            );
+        }
+        let access_from_another_account = Mcp::open(
+            &gateway,
+            issuer.token_with("stranger", "original", json!({"scope":"files:read"}))?,
+        )
+        .await?;
+        assert_eq!(
+            access_from_another_account
+                .call("fs_read", json!({"deviceId":id,"path":"hello.txt"}))
+                .await?["structuredContent"]["code"],
+            "DEVICE_NOT_FOUND"
+        );
+        let (response, done) = tokio::join!(
+            read.call("fs_read", json!({"path":"hello.txt"})),
+            complete_native(&mut socket, &id, "ReadFileCommand"),
+        );
+        done?;
+        assert_eq!(response?["structuredContent"]["deviceId"], id);
+        let marker = gateway
+            .store_dir
+            .path()
+            .join(crate::setup::FULL_ACCESS_FILE);
+        std::fs::write(&marker, &id)?;
+        assert!(listed(&privileged.list().await?, "fs_write").is_some());
+        assert!(listed(&privileged.list().await?, "window_list").is_some());
+        assert!(listed(&privileged.list().await?, "device_access_invite").is_some());
+        assert!(listed(&read.list().await?, "fs_write").is_none());
+        assert!(listed(&access_from_another_account.list().await?, "fs_list").is_none());
+        let other = Mcp::open(
+            &gateway,
+            issuer.token_with(
+                "stranger",
+                "original",
+                json!({"scope":"devices:pair files:read files:write dev:execute"}),
+            )?,
+        )
+        .await?;
+        let other_id = gateway
+            .pair(&other, "Other device", &"c".repeat(64))
+            .await?;
+        assert!(listed(&other.list().await?, "window_list").is_none());
+        assert_eq!(
+            other
+                .call(
+                    "device_access_invite",
+                    json!({"deviceId": other_id,"role":"develop"})
+                )
+                .await?["structuredContent"]["code"],
+            "FORBIDDEN"
+        );
+        let write = json!({"path":"notes.txt","content":"new","createIfMissing":true});
+        assert_eq!(
+            read.call("fs_write", write.clone()).await?["structuredContent"]["code"],
+            "FORBIDDEN"
+        );
+        let (response, done) = tokio::join!(
+            privileged.call("fs_write", write.clone()),
+            complete_native(&mut socket, &id, "WriteFileCommand"),
+        );
+        done?;
+        assert_eq!(response?["structuredContent"]["deviceId"], id);
+        let invited = privileged
+            .call("device_access_invite", json!({"deviceId":id,"role":"read"}))
+            .await?;
+        let claim = other
+            .call(
+                "device_access_claim",
+                json!({"inviteCode":invited["structuredContent"]["inviteCode"]}),
+            )
+            .await?;
+        let proof = json!({"inviteId":invited["structuredContent"]["inviteId"],"confirmationCode":claim["structuredContent"]["confirmationCode"]});
+        assert_eq!(
+            other.call("device_access_confirm", proof.clone()).await?["structuredContent"]["code"],
+            "FORBIDDEN"
+        );
+        privileged.call("device_access_confirm", proof).await?;
+        assert!(listed(&other.list().await?, "fs_list").is_some());
+        assert!(listed(&other.list().await?, "window_list").is_none());
+        let mut other_write = write.clone();
+        other_write["deviceId"] = json!(id);
+        assert_eq!(
+            other.call("fs_write", other_write).await?["structuredContent"]["code"],
+            "FORBIDDEN"
+        );
+        std::fs::remove_file(marker)?;
+        assert!(listed(&privileged.list().await?, "fs_write").is_none());
+        assert!(listed(&other.list().await?, "fs_list").is_none());
+        assert_eq!(
+            privileged.call("fs_write", write).await?["structuredContent"]["code"],
+            "FORBIDDEN"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shared_catalog_and_dispatch_agree_for_two_devices_with_different_contracts()
+    -> Result<()> {
+        let issuer = Issuer::start().await?;
+        let gateway = TestGateway::start(&issuer).await?;
+        let mcp = Mcp::open(&gateway, issuer.token("owner", "original")?).await?;
+        let first_token = "a".repeat(64);
+        let second_token = "b".repeat(64);
+        let first = gateway.pair(&mcp, "first", &first_token).await?;
+        let second = gateway.pair(&mcp, "second", &second_token).await?;
+        let _a = gateway
+            .agent(
+                &first,
+                &first_token,
+                json!([
+                    definition("fetch-mcp.fetch", "url"),
+                    definition("context7.query-docs", "query")
+                ]),
+            )
+            .await?;
+        let mut b = gateway
+            .agent(
+                &second,
+                &second_token,
+                json!([
+                    definition("fetch-mcp.fetch", "resource"),
+                    definition("memory.read_graph", "format")
+                ]),
+            )
+            .await?;
+        let ambiguous = mcp.list().await?;
+        assert!(listed(&ambiguous, "fetch-mcp.fetch").is_none());
+        assert!(listed(&ambiguous, "context7.query-docs").is_some());
+        assert!(listed(&ambiguous, "memory.read_graph").is_some());
+        assert_eq!(
+            mcp.call(
+                "fetch-mcp.fetch",
+                json!({"deviceId":second,"resource":"local"})
+            )
+            .await?["structuredContent"]["code"],
+            "INVALID_REQUEST"
+        );
+        let default = mcp
+            .call(
+                "device_set_default",
+                json!({"pairedDeviceId":first.clone()}),
+            )
+            .await?;
+        assert_eq!(
+            default["content"][0]["text"],
+            "Default Windows device updated."
+        );
+        let catalog = mcp.list().await?;
+        assert_eq!(
+            listed(&catalog, "fetch-mcp.fetch").unwrap()["inputSchema"]["required"],
+            json!(["url"])
+        );
+        assert!(listed(&catalog, "context7.query-docs").is_some());
+        assert!(listed(&catalog, "memory.read_graph").is_some());
+        let mismatch = mcp
+            .call("fetch-mcp.fetch", json!({"deviceId":second,"url":"local"}))
+            .await?;
+        assert_eq!(mismatch["structuredContent"]["code"], "INVALID_REQUEST");
+        assert!(
+            timeout(Duration::from_millis(30), next(&mut b))
+                .await
+                .is_err()
+        );
+
+        let memory_args = json!({"format":"json"});
+        let (reply, dispatched) = tokio::join!(
+            mcp.call(
+                "memory.read_graph",
+                json!({"deviceId":second,"format":"json"})
+            ),
+            complete(&mut b, "memory.read_graph", &second, memory_args),
+        );
+        dispatched?;
+        assert_eq!(reply?["structuredContent"]["deviceId"], second);
+
+        mcp.call("device_set_default", json!({"pairedDeviceId":second}))
+            .await?;
+        let catalog = mcp.list().await?;
+        assert_eq!(
+            listed(&catalog, "fetch-mcp.fetch").unwrap()["inputSchema"]["required"],
+            json!(["resource"])
+        );
+        let (reply, dispatched) = tokio::join!(
+            mcp.call(
+                "fetch-mcp.fetch",
+                json!({"deviceId":second,"resource":"local"})
+            ),
+            complete(
+                &mut b,
+                "fetch-mcp.fetch",
+                &second,
+                json!({"resource":"local"})
+            ),
+        );
+        dispatched?;
+        assert_eq!(reply?["structuredContent"]["deviceId"], second);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_token_challenges_and_fresh_tokens_remain_bound_to_their_own_account()
+    -> Result<()> {
+        let issuer = Issuer::start().await?;
+        let gateway = TestGateway::start(&issuer).await?;
+        let email = json!({"email":"same-address@example.test"});
+        let owner = Mcp::open(
+            &gateway,
+            issuer.token_with("google-oauth2|owner", "original", email.clone())?,
+        )
+        .await?;
+        let other = Mcp::open(
+            &gateway,
+            issuer.token_with("auth0|other", "original", email)?,
+        )
+        .await?;
+        let credential = "a".repeat(64);
+        let id = gateway.pair(&owner, "DINER", &credential).await?;
+        let _socket = gateway
+            .agent(
+                &id,
+                &credential,
+                json!([definition("fetch-mcp.fetch", "url")]),
+            )
+            .await?;
+        assert_eq!(other.devices().await?, json!([]));
+        assert_eq!(
+            other.call("device_status", json!({})).await?["structuredContent"]["code"],
+            "NO_PAIRED_DEVICE"
+        );
+        assert_eq!(
+            other.call("device_status", json!({"deviceId":id})).await?["structuredContent"]["code"],
+            "DEVICE_NOT_FOUND"
+        );
+
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}});
+        let anonymous = gateway.http.post(&owner.url).json(&request).send().await?;
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            !anonymous.headers()[header::WWW_AUTHENTICATE]
+                .to_str()?
+                .contains("error=")
+        );
+        let now = jsonwebtoken::get_current_timestamp();
+        for claims in [
+            json!({"exp":now - 300}),
+            json!({"aud":"https://wrong-audience.test/"}),
+            json!({"iss":"https://wrong-issuer.test/"}),
+            json!({"gty":"client-credentials"}),
+        ] {
+            let rejected = Mcp::with_token(
+                &gateway,
+                issuer.token_with("google-oauth2|owner", "original", claims)?,
+            )
+            .post(request.clone())
+            .await?;
+            assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
+            assert!(
+                rejected.headers()[header::WWW_AUTHENTICATE]
+                    .to_str()?
+                    .contains("error=\"invalid_token\"")
+            );
+            assert_eq!(
+                rejected.headers()[header::CACHE_CONTROL],
+                "private, no-store"
+            );
+        }
+
+        let renewed = Mcp::with_token(
+            &gateway,
+            issuer.token_with(
+                "google-oauth2|owner",
+                "original",
+                json!({"exp":now+3600,"email":"changed@example.test"}),
+            )?,
+        );
+        let catalog = renewed.post(request).await?.error_for_status()?;
+        assert_eq!(
+            catalog.headers()[header::CACHE_CONTROL],
+            "private, no-store"
+        );
+        assert!(
+            catalog
+                .headers()
+                .get_all(header::VARY)
+                .iter()
+                .any(|value| value == "Authorization")
+        );
+        assert!(listed(&catalog.json::<Value>().await?["result"], "fetch-mcp.fetch").is_some());
+        assert_eq!(renewed.devices().await?[0]["deviceId"], id);
+        assert!(listed(&other.list().await?, "fetch-mcp.fetch").is_none());
+
+        let read_only = Mcp::with_token(
+            &gateway,
+            issuer.token_with(
+                "google-oauth2|owner",
+                "original",
+                json!({"scope":"files:read"}),
+            )?,
+        );
+        assert!(listed(&read_only.list().await?, "fetch-mcp.fetch").is_none());
+        assert_eq!(
+            read_only.call("device_list", json!({})).await?["structuredContent"]["code"],
+            "FORBIDDEN"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn short_token_refresh_fixture_rotates_and_keeps_paired_owner() -> Result<()> {
+        let issuer = Issuer::start().await?;
+        let gateway =
+            TestGateway::start_with_policy(&issuer, Arc::new(tempfile::tempdir()?), true).await?;
+        let scope = crate::setup::FULL_SCOPES.join(" ");
+        let owner_claims = json!({"scope": scope});
+        let owner = Mcp::open(
+            &gateway,
+            issuer.token_with("owner", "original", owner_claims.clone())?,
+        )
+        .await?;
+        let device = gateway
+            .pair(&owner, "Refresh fixture", &"a".repeat(64))
+            .await?;
+        let public = url::Url::parse("https://agentbridge.test/")?;
+        let metadata_path = ".well-known/oauth-protected-resource/mcp";
+        let metadata: Value = gateway
+            .http
+            .get(format!("{}/{metadata_path}", gateway.base))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(
+            metadata,
+            json!({
+                "resource": public.join("mcp")?.as_str(),
+                "authorization_servers": [issuer.url()],
+                "scopes_supported": crate::setup::FULL_SCOPES,
+            })
+        );
+        let metadata_url = public.join(metadata_path)?;
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}});
+        let anonymous = gateway.http.post(&owner.url).json(&request).send().await?;
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        assert!(crate::setup::oauth_challenge_matches(
+            anonymous.headers()[header::WWW_AUTHENTICATE].to_str()?,
+            &metadata_url,
+        ));
+
+        let now = jsonwebtoken::get_current_timestamp();
+        let expired = issuer.token_with(
+            "owner",
+            "original",
+            json!({
+                "iat": now - 92, "exp": now - 90, "scope": scope,
+            }),
+        )?;
+        let rejected = Mcp::with_token(&gateway, expired).post(request).await?;
+        assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
+        let challenge = rejected.headers()[header::WWW_AUTHENTICATE].to_str()?;
+        assert!(crate::setup::oauth_challenge_matches(
+            challenge,
+            &metadata_url
+        ));
+        assert!(challenge.contains("error=\"invalid_token\""));
+
+        // The OAuth client exchanges the refresh token with its issuer, not with the Gateway.
+        let mut claims = owner_claims;
+        claims["iat"] = json!(now);
+        claims["exp"] = json!(now + 5);
+        let access = issuer.token_with("owner", "original", claims)?;
+        let state = Arc::new(Mutex::new(Some("first-refresh")));
+        let endpoint = Router::new().route("/oauth/token", post(move |body: axum::body::Bytes| {
+            let state = state.clone();
+            let access = access.clone();
+            async move {
+                let form: BTreeMap<_, _> = url::form_urlencoded::parse(&body).collect();
+                if form.get("client_id").map(|value| value.as_ref()) != Some("fixture-client")
+                    || form.get("grant_type").map(|value| value.as_ref()) != Some("refresh_token")
+                {
+                    return (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid_request"})));
+                }
+                let presented = form.get("refresh_token").map(|value| value.as_ref());
+                let mut current = state.lock().unwrap();
+                if presented.is_some() && *current == presented {
+                    let rotated = if presented == Some("first-refresh") { "second-refresh" } else { "third-refresh" };
+                    *current = Some(rotated);
+                    return (StatusCode::OK, Json(json!({
+                        "access_token": access, "refresh_token": rotated, "expires_in": 5, "token_type": "Bearer",
+                    })));
+                }
+                *current = None;
+                (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid_grant"})))
+            }
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/oauth/token", listener.local_addr()?);
+        let server = tokio::spawn(async move { axum::serve(listener, endpoint).await });
+        let refresh = |token| {
+            gateway
+                .http
+                .post(&url)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(format!(
+                    "grant_type=refresh_token&client_id=fixture-client&refresh_token={token}"
+                ))
+        };
+        let renewed: Value = refresh("first-refresh")
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(renewed["expires_in"], 5);
+        let rotated = renewed["refresh_token"]
+            .as_str()
+            .context("fixture returned no rotation")?;
+        assert_ne!(rotated, "first-refresh");
+        let renewed = Mcp::open(
+            &gateway,
+            renewed["access_token"]
+                .as_str()
+                .context("fixture token missing")?
+                .into(),
+        )
+        .await?;
+        assert_eq!(renewed.devices().await?[0]["deviceId"], device);
+        let reused = refresh("first-refresh").send().await?;
+        assert_eq!(reused.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(reused.json::<Value>().await?["error"], "invalid_grant");
+        assert_eq!(
+            refresh(rotated).send().await?.json::<Value>().await?["error"],
+            "invalid_grant"
+        );
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn gateway_restart_preserves_pairing_and_agent_reconnect_restores_the_live_catalog()
+    -> Result<()> {
+        let issuer = Issuer::start().await?;
+        let mut gateway = TestGateway::start(&issuer).await?;
+        let token = issuer.token("owner", "original")?;
+        let mcp = Mcp::open(&gateway, token.clone()).await?;
+        let credential = "c".repeat(64);
+        let id = gateway.pair(&mcp, "DINER", &credential).await?;
+        let catalog = json!([definition("fetch-mcp.fetch", "url")]);
+        let socket = gateway.agent(&id, &credential, catalog.clone()).await?;
+        assert_eq!(mcp.devices().await?[0]["online"], true);
+        assert!(listed(&mcp.list().await?, "fetch-mcp.fetch").is_some());
+
+        let store = gateway.store_dir.clone();
+        gateway.server.abort();
+        assert!((&mut gateway.server).await.unwrap_err().is_cancelled());
+        drop(socket);
+        drop(gateway);
+
+        let gateway = TestGateway::start_with_store(&issuer, store).await?;
+        let mcp = Mcp::open(&gateway, token).await?;
+        let offline = mcp.devices().await?;
+        assert_eq!(offline[0]["deviceId"], id);
+        assert_eq!(offline[0]["online"], false);
+        assert_eq!(
+            mcp.call("device_status", json!({})).await?["structuredContent"]["code"],
+            "NO_ACTIVE_DEVICE"
+        );
+        assert_eq!(
+            mcp.call("device_status", json!({"deviceId":id})).await?["structuredContent"]["online"],
+            false
+        );
+        assert!(listed(&mcp.list().await?, "fetch-mcp.fetch").is_none());
+
+        let mut agent = gateway.agent(&id, &credential, catalog).await?;
+        assert_eq!(mcp.devices().await?[0]["online"], true);
+        assert!(listed(&mcp.list().await?, "fetch-mcp.fetch").is_some());
+        for explicit in [true, false, true, false, true] {
+            let listed_id = mcp.devices().await?[0]["deviceId"].clone();
+            assert_eq!(listed_id, id);
+            let args = json!({"url":"local"});
+            let mut request = args.clone();
+            if explicit {
+                request["deviceId"] = listed_id;
+            }
+            let (reply, dispatched) = tokio::join!(
+                mcp.call("fetch-mcp.fetch", request),
+                complete(&mut agent, "fetch-mcp.fetch", &id, args),
+            );
+            dispatched?;
+            assert_eq!(reply?["structuredContent"]["deviceId"], id);
+        }
+        Ok(())
+    }
+
+    async fn grant_access(
+        owner: &Mcp,
+        member: &Mcp,
+        device: &str,
+        role: &str,
+        subject: &str,
+    ) -> Result<String> {
+        let invite = owner
+            .call(
+                "device_access_invite",
+                json!({"deviceId":device,"role":role}),
+            )
+            .await?;
+        let invite = &invite["structuredContent"];
+        let claim = member
+            .call(
+                "device_access_claim",
+                json!({"inviteCode":invite["inviteCode"]}),
+            )
+            .await?;
+        let proof = &claim["structuredContent"]["confirmationCode"];
+        assert!(valid_hex(
+            proof.as_str().context("missing confirmation code")?,
+            32
+        ));
+        let pending = owner
+            .call("device_access_list", json!({"deviceId":device}))
+            .await?;
+        assert_eq!(
+            pending["structuredContent"]["pendingInvitations"][0]["claimedAccount"]["Subject"],
+            subject
+        );
+        assert!(
+            pending["structuredContent"]["pendingInvitations"][0]
+                .get("confirmationCode")
+                .is_none()
+        );
+        assert!(
+            !member
+                .devices()
+                .await?
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["deviceId"] == device)
+        );
+        let approval = json!({"inviteId":invite["inviteId"],"confirmationCode":proof});
+        assert_eq!(
+            member
+                .call("device_access_confirm", approval.clone())
+                .await?["structuredContent"]["code"],
+            "INVITATION_UNAVAILABLE"
+        );
+        let granted = owner
+            .call("device_access_confirm", approval.clone())
+            .await?;
+        assert_eq!(granted["structuredContent"]["role"], role);
+        assert_eq!(
+            owner.call("device_access_confirm", approval).await?["structuredContent"]["code"],
+            "INVITATION_UNAVAILABLE"
+        );
+        assert_eq!(
+            member
+                .call(
+                    "device_access_claim",
+                    json!({"inviteCode":invite["inviteCode"]})
+                )
+                .await?["structuredContent"]["code"],
+            "INVITATION_UNAVAILABLE"
+        );
+        Ok(granted["structuredContent"]["grantId"]
+            .as_str()
+            .context("missing grant ID")?
+            .to_owned())
+    }
+
+    async fn complete_native(socket: &mut Socket, id: &str, command_type: &str) -> Result<()> {
+        let call = next(socket).await?;
+        assert_eq!(call["target"], "ReceiveCommand");
+        let command = &call["arguments"][0];
+        assert_eq!(command["deviceId"], id);
+        assert_eq!(command["commandType"], command_type);
+        send(
+            socket,
+            json!({"type":1,"target":"SubmitResult","arguments":[{
+                "commandId":command["commandId"],"success":true,"data":{"deviceId":id}
+            }]}),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn owner_grants_are_account_scoped_and_survive_gateway_restart() -> Result<()> {
+        const ALL: &str = "files:read files:write dev:execute";
+        let issuer = Issuer::start().await?;
+        let mut gateway = TestGateway::start(&issuer).await?;
+        let owner_token = issuer.token_with("owner", "original", json!({"scope":ALL}))?;
+        let member_token = issuer.token_with("member", "original", json!({"scope":ALL}))?;
+        let owner = Mcp::open(&gateway, owner_token.clone()).await?;
+        let member = Mcp::open(&gateway, member_token.clone()).await?;
+        let outsider = Mcp::open(&gateway, issuer.token("outsider", "original")?).await?;
+        let device_token = "d".repeat(64);
+        let id = gateway.pair(&owner, "DINER", &device_token).await?;
+        let other_id = gateway
+            .pair(&owner, "owner's other computer", &"e".repeat(64))
+            .await?;
+        owner
+            .call("device_set_default", json!({"pairedDeviceId":other_id}))
+            .await?;
+        let catalog = json!([definition("fetch-mcp.fetch", "url")]);
+        let mut socket = gateway.agent(&id, &device_token, catalog.clone()).await?;
+
+        let role_to_revoke = grant_access(&owner, &member, &id, "read", "member").await?;
+        assert_eq!(outsider.devices().await?, json!([]));
+        assert!(listed(&outsider.list().await?, "fs_read").is_none());
+        assert_eq!(
+            outsider
+                .call("fs_read", json!({"deviceId":id,"path":"C:/fixture.txt"}))
+                .await?["structuredContent"]["code"],
+            "DEVICE_NOT_FOUND"
+        );
+        assert_eq!(
+            member
+                .call(
+                    "device_access_invite",
+                    json!({"deviceId":id,"role":"develop"})
+                )
+                .await?["structuredContent"]["code"],
+            "DEVICE_NOT_FOUND"
+        );
+        assert_eq!(
+            member
+                .call("device_unpair", json!({"pairedDeviceId":id}))
+                .await?["structuredContent"]["code"],
+            "DEVICE_NOT_FOUND"
+        );
+        assert_eq!(
+            member
+                .call(
+                    "device_access_revoke",
+                    json!({"deviceId":id,"grantId":role_to_revoke})
+                )
+                .await?["structuredContent"]["code"],
+            "GRANT_NOT_FOUND"
+        );
+
+        member
+            .call("device_set_default", json!({"pairedDeviceId":id}))
+            .await?;
+        assert_eq!(member.devices().await?[0]["isDefault"], true);
+        assert_eq!(member.devices().await?[0]["isOwner"], false);
+        assert_eq!(
+            owner
+                .devices()
+                .await?
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["isDefault"] == true)
+                .unwrap()["deviceId"],
+            other_id
+        );
+        let visible = member.list().await?;
+        assert!(listed(&visible, "fs_read").is_some());
+        assert!(listed(&visible, "fs_write").is_none());
+        assert!(listed(&visible, "fetch-mcp.fetch").is_none());
+        let write = json!({"path":"C:/fixture.txt","content":"fixture"});
+        assert_eq!(
+            member.call("fs_write", write.clone()).await?["structuredContent"]["code"],
+            "FORBIDDEN"
+        );
+        assert_eq!(
+            member
+                .call("fetch-mcp.fetch", json!({"deviceId":id,"url":"fixture"}))
+                .await?["structuredContent"]["code"],
+            "FORBIDDEN"
+        );
+        let (read, sent) = tokio::join!(
+            member.call("fs_read", json!({"path":"C:/fixture.txt"})),
+            complete_native(&mut socket, &id, "ReadFileCommand"),
+        );
+        sent?;
+        assert_eq!(read?["structuredContent"]["deviceId"], id);
+
+        let store = gateway.store_dir.clone();
+        gateway.server.abort();
+        assert!((&mut gateway.server).await.unwrap_err().is_cancelled());
+        drop(socket);
+        drop(gateway);
+        let gateway = TestGateway::start_with_store(&issuer, store).await?;
+        let owner = Mcp::open(&gateway, owner_token).await?;
+        let member = Mcp::open(&gateway, member_token).await?;
+        assert_eq!(member.devices().await?[0]["isDefault"], true);
+        assert_eq!(member.devices().await?[0]["online"], false);
+        let mut socket = gateway.agent(&id, &device_token, catalog).await?;
+        let revoke = |grant_id: &str| json!({"deviceId":id,"grantId":grant_id});
+        assert_eq!(
+            owner
+                .call("device_access_revoke", revoke(&role_to_revoke))
+                .await?["content"][0]["text"],
+            "Device access revoked."
+        );
+        assert_eq!(member.devices().await?, json!([]));
+
+        let writer = grant_access(&owner, &member, &id, "write", "member").await?;
+        assert_eq!(member.devices().await?[0]["isDefault"], false);
+        assert!(listed(&member.list().await?, "fs_write").is_some());
+        let (written, sent) = tokio::join!(
+            member.call("fs_write", write.clone()),
+            complete_native(&mut socket, &id, "WriteFileCommand"),
+        );
+        sent?;
+        assert_eq!(written?["structuredContent"]["deviceId"], id);
+        let less_scope = Mcp::open(
+            &gateway,
+            issuer.token_with("member", "original", json!({"scope":"files:read"}))?,
+        )
+        .await?;
+        assert_eq!(less_scope.devices().await?[0]["deviceId"], id);
+        assert!(listed(&less_scope.list().await?, "fs_write").is_none());
+        assert_eq!(
+            less_scope.call("fs_write", write).await?["structuredContent"]["code"],
+            "FORBIDDEN"
+        );
+        owner.call("device_access_revoke", revoke(&writer)).await?;
+
+        let developer = grant_access(&owner, &member, &id, "develop", "member").await?;
+        assert!(listed(&member.list().await?, "fetch-mcp.fetch").is_some());
+        let args = json!({"url":"fixture"});
+        let (done, dispatched) = tokio::join!(
+            member.call("fetch-mcp.fetch", args.clone()),
+            complete(&mut socket, "fetch-mcp.fetch", &id, args),
+        );
+        dispatched?;
+        assert_eq!(done?["structuredContent"]["deviceId"], id);
+        owner
+            .call("device_access_revoke", revoke(&developer))
+            .await?;
+        assert!(listed(&member.list().await?, "fetch-mcp.fetch").is_none());
+        assert_eq!(
+            member.call("device_status", json!({"deviceId":id})).await?["structuredContent"]["code"],
+            "DEVICE_NOT_FOUND"
+        );
+        assert_eq!(
+            owner.call("device_status", json!({"deviceId":id})).await?["structuredContent"]["online"],
+            true
+        );
+        assert!(listed(&owner.list().await?, "fetch-mcp.fetch").is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn signing_key_outage_does_not_trigger_an_oauth_challenge() -> Result<()> {
+        let issuer = Issuer::start().await?;
+        let gateway = TestGateway::start(&issuer).await?;
+        let original = Mcp::open(&gateway, issuer.token("owner", "original")?).await?;
+        let credential = "d".repeat(64);
+        let device = gateway.pair(&original, "DINER", &credential).await?;
+        let _agent = gateway
+            .agent(
+                &device,
+                &credential,
+                json!([definition("fetch-mcp.fetch", "url")]),
+            )
+            .await?;
+        let renewed = Mcp::with_token(&gateway, issuer.token("owner", "rotated")?);
+        let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}});
+        issuer.set_jwks(&["original", "rotated"], false);
+        for _ in 0..2 {
+            let response = renewed.post(list.clone()).await?;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()[header::RETRY_AFTER], "10");
+            assert!(!response.headers().contains_key(header::WWW_AUTHENTICATE));
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "private, no-store"
+            );
+        }
+        assert_eq!(original.devices().await?[0]["deviceId"], device);
+
+        issuer.set_jwks(&["original", "rotated"], true);
+        sleep(RETRY_INTERVAL).await;
+        assert_eq!(renewed.devices().await?[0]["deviceId"], device);
+        assert!(listed(&renewed.list().await?, "fetch-mcp.fetch").is_some());
+
+        let unknown = Mcp::with_token(&gateway, issuer.token("owner", "not-published")?);
+        let rejected = unknown.post(list).await?;
+        assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            rejected.headers()[header::WWW_AUTHENTICATE]
+                .to_str()?
+                .contains("error=\"invalid_token\"")
+        );
+        Ok(())
+    }
 }

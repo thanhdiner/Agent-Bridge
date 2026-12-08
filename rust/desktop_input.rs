@@ -144,6 +144,7 @@ pub(super) fn execute(command: &str, input: Value) -> ToolResult {
             let pt = point(args.x, args.y)?;
             let info = click(Click {
                 expected_foreground_window_handle: hex(window),
+                expected_hit_window_handle: None,
                 x: pt.x,
                 y: pt.y,
                 button: args.button,
@@ -269,7 +270,7 @@ fn cursor(point: POINT) -> ToolResult<()> {
     unsafe { SetCursorPos(point.x, point.y) }.map_err(|error| os("SCREEN_INPUT_FAILED", error))
 }
 
-fn require_cursor(expected: POINT) -> ToolResult<()> {
+pub(super) fn require_cursor(expected: POINT) -> ToolResult<()> {
     let mut current = POINT::default();
     unsafe { GetCursorPos(&mut current) }.map_err(|error| os("SCREEN_INPUT_FAILED", error))?;
     if current.x != expected.x || current.y != expected.y {

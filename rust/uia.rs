@@ -248,16 +248,22 @@ pub fn execute(command: &str, args: Value) -> ToolResult {
         "UiClickCommand" => {
             let (element, mut node) = select(&automation, &root, &args.selector)?;
             verify_target(&element, window)?;
-            let invoke = unsafe {
-                element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-            }
-            .map_err(|error| desktop::os("UI_CLICK_FAILED", error))?;
-            if args.focus_window.unwrap_or(true) {
+            let focus = args.focus_window.unwrap_or(true);
+            if focus {
                 desktop::focus(window)?;
             }
-            unsafe { invoke.Invoke() }.map_err(|error| desktop::os("UI_CLICK_FAILED", error))?;
+            verify_target(&element, window)?;
+            if desktop::pid(window) != process {
+                return Err(ToolError::new(
+                    "WINDOW_GUARD_MISMATCH",
+                    "Window process changed",
+                ));
+            }
+            if focus {
+                desktop::require_foreground(window)?;
+            }
+            node["clickMethod"] = json!(activate(&element)?);
             node["windowHandle"] = json!(desktop::hex(window));
-            node["clickMethod"] = json!("Invoke");
             node["occurrenceIndex"] = json!(args.selector.occurrence_index);
             Ok(node)
         }
@@ -266,6 +272,66 @@ pub fn execute(command: &str, args: Value) -> ToolResult {
             "UI Automation command is unavailable",
         )),
     }
+}
+
+fn activate(element: &IUIAutomationElement) -> ToolResult<&'static str> {
+    let failure = |operation: &str, error: windows::core::Error| {
+        ToolError::new(
+            "UI_CLICK_FAILED",
+            format!(
+                "{operation}: {error} (HRESULT 0x{:08X})",
+                error.code().0 as u32
+            ),
+        )
+    };
+    // Selecting a tab is a SelectionItem operation, even if the provider also advertises Invoke.
+    let selection =
+        if unsafe { element.CurrentControlType() }.map_err(failed)? == UIA_TabItemControlTypeId {
+            match unsafe {
+                element.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                    UIA_SelectionItemPatternId,
+                )
+            } {
+                Ok(pattern) => Some(pattern),
+                // Some providers return a null pattern with S_OK.
+                Err(error) if matches!(error.code().0 as u32, 0 | UIA_E_NOTSUPPORTED) => None,
+                Err(error) => return Err(failure("Get tab selection pattern", error)),
+            }
+        } else {
+            None
+        };
+    if let Some(item) = selection {
+        let is_selected = || unsafe { item.CurrentIsSelected() }.map(|value| value.as_bool());
+        if !is_selected().map_err(|error| failure("Read tab selection", error))? {
+            unsafe { item.Select() }.map_err(|error| failure("Select tab", error))?;
+        }
+        let deadline = Instant::now() + Duration::from_millis(400);
+        loop {
+            if is_selected().map_err(|error| failure("Verify tab selection", error))? {
+                return Ok("SelectionItem");
+            }
+            if Instant::now() >= deadline {
+                return Err(ToolError::new(
+                    "UI_CLICK_FAILED",
+                    "Tab did not become selected after SelectionItem.Select",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let invoke =
+        unsafe { element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }
+            .map_err(|error| failure("Control does not expose Invoke", error))?;
+    unsafe { invoke.Invoke() }.map_err(|error| failure("Invoke control", error))?;
+    Ok("Invoke")
+}
+
+pub(crate) fn request_window_focus(window: HWND) -> ToolResult<()> {
+    let _com = Com::enter()?;
+    let automation = automation()?;
+    let element = unsafe { automation.ElementFromHandle(window) }.map_err(failed)?;
+    verify_target(&element, window)?;
+    unsafe { element.SetFocus() }.map_err(failed)
 }
 
 pub fn focus_control(window: HWND, selector: &Selector) -> ToolResult<Value> {

@@ -54,6 +54,13 @@ pub(super) fn execute(command: &str, input: Value) -> ToolResult {
             "The selected control is disabled",
         ));
     }
+    if mutate && matches!(command, "UiSetValueCommand" | "UiRangeValueCommand") {
+        desktop::shell::require_input_desktop(&[window])?;
+        verify_target(&element, window)?;
+        if foreground {
+            desktop::require_foreground(window)?;
+        }
+    }
     match command {
         "UiFocusCommand" => {
             let before = focused(&element);
@@ -86,7 +93,7 @@ pub(super) fn execute(command: &str, input: Value) -> ToolResult {
             );
         }
         "UiGetValueCommand" => merge(&mut node, value_fields(&element, 65_536)),
-        "UiSetValueCommand" => merge(&mut node, set_value(&element, &input, foreground)?),
+        "UiSetValueCommand" => merge(&mut node, set_value(&element, &input, window, foreground)?),
         "UiGetTextCommand" => merge(&mut node, read_text(&element, &input)?),
         "UiToggleCommand" => merge(&mut node, toggle(&element, action)?),
         "UiExpandCollapseCommand" => merge(&mut node, expand(&element, action)?),
@@ -410,7 +417,39 @@ fn current_value(element: &IUIAutomationElement) -> Option<String> {
     }
 }
 
-fn set_value(element: &IUIAutomationElement, input: &Value, set_focus: bool) -> ToolResult {
+fn stable_value<T>(
+    mut read: impl FnMut() -> ToolResult<T>,
+    matches: impl Fn(&T) -> bool,
+    failure_code: &'static str,
+) -> ToolResult<T> {
+    let mut consecutive = 0;
+    let start = Instant::now();
+    loop {
+        let current = read()?;
+        consecutive = if matches(&current) {
+            consecutive + 1
+        } else {
+            0
+        };
+        if consecutive >= 3 {
+            return Ok(current);
+        }
+        if start.elapsed() >= Duration::from_millis(600) {
+            return Err(ToolError::new(
+                failure_code,
+                "The control did not settle at the requested value after the single write",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn set_value(
+    element: &IUIAutomationElement,
+    input: &Value,
+    window: HWND,
+    set_focus: bool,
+) -> ToolResult {
     if password(element) {
         return Err(ToolError::new(
             "ACCESS_DENIED",
@@ -420,7 +459,34 @@ fn set_value(element: &IUIAutomationElement, input: &Value, set_focus: bool) -> 
     let value = input["value"]
         .as_str()
         .ok_or_else(|| ToolError::invalid("value must be a string"))?;
-    let pattern: IUIAutomationValuePattern = get(element, UIA_ValuePatternId)?;
+    let text_pattern = get::<IUIAutomationValuePattern>(element, UIA_ValuePatternId);
+    let slider = unsafe { element.CurrentControlType() }
+        .is_ok_and(|control| control == UIA_SliderControlTypeId);
+    if (slider || text_pattern.is_err())
+        && let Ok(pattern) = get::<IUIAutomationRangeValuePattern>(element, UIA_RangeValuePatternId)
+    {
+        if input["append"] == true {
+            return Err(ToolError::invalid(
+                "A numeric range value cannot be appended",
+            ));
+        }
+        let desired = value
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| {
+                ToolError::invalid("A numeric range control requires a finite number")
+            })?;
+        focus_value_control(element, window, set_focus)?;
+        let result = range_with_pattern(&pattern, "set", &json!({"value":desired}))?;
+        let readback = result["valueAfter"].to_string();
+        return Ok(
+            json!({"writeMethod":"RangeValuePattern","isPassword":false,"appended":false,
+            "verified":true,"valueLength":readback.len(),"value":readback,"valueTruncated":false}),
+        );
+    }
+    let pattern = text_pattern?;
     if unsafe { pattern.CurrentIsReadOnly() }
         .map_err(failed)?
         .as_bool()
@@ -445,18 +511,35 @@ fn set_value(element: &IUIAutomationElement, input: &Value, set_focus: bool) -> 
             "The value contains NUL or exceeds 65536 characters",
         ));
     }
-    if set_focus {
-        unsafe { element.SetFocus() }.map_err(failed)?;
-    }
+    focus_value_control(element, window, set_focus)?;
     unsafe { pattern.SetValue(&BSTR::from(&target)) }.map_err(failed)?;
-    let readback = unsafe { pattern.CurrentValue() }
-        .map_err(failed)?
-        .to_string();
+    let readback = stable_value(
+        || {
+            unsafe { pattern.CurrentValue() }
+                .map(|value| value.to_string())
+                .map_err(failed)
+        },
+        |value| value == &target,
+        "UI_VALUE_VERIFICATION_FAILED",
+    )?;
     Ok(
-        json!({"writeMethod":"ValuePattern","isPassword":false,"appended":append,"verified":readback==target,
+        json!({"writeMethod":"ValuePattern","isPassword":false,"appended":append,"verified":true,
         "valueLength":readback.encode_utf16().count(),"value":utf16_prefix(&readback, 65_536),
         "valueTruncated":readback.encode_utf16().count()>65_536}),
     )
+}
+
+fn focus_value_control(
+    element: &IUIAutomationElement,
+    window: HWND,
+    set_focus: bool,
+) -> ToolResult<()> {
+    if set_focus {
+        unsafe { element.SetFocus() }.map_err(failed)?;
+        desktop::require_foreground(window)?;
+    }
+    desktop::shell::require_input_desktop(&[window])?;
+    verify_target(element, window)
 }
 
 fn read_text(element: &IUIAutomationElement, input: &Value) -> ToolResult {
@@ -554,6 +637,14 @@ fn read_text(element: &IUIAutomationElement, input: &Value) -> ToolResult {
 
 fn range(element: &IUIAutomationElement, action: &str, input: &Value) -> ToolResult {
     let pattern: IUIAutomationRangeValuePattern = get(element, UIA_RangeValuePatternId)?;
+    range_with_pattern(&pattern, action, input)
+}
+
+fn range_with_pattern(
+    pattern: &IUIAutomationRangeValuePattern,
+    action: &str,
+    input: &Value,
+) -> ToolResult {
     let minimum = unsafe { pattern.CurrentMinimum() }.map_err(failed)?;
     let maximum = unsafe { pattern.CurrentMaximum() }.map_err(failed)?;
     let before = unsafe { pattern.CurrentValue() }.map_err(failed)?;
@@ -593,13 +684,23 @@ fn range(element: &IUIAutomationElement, action: &str, input: &Value) -> ToolRes
                 "The range is read-only",
             ));
         }
-        unsafe { pattern.SetValue(desired) }.map_err(failed)?;
+        if (before - desired).abs() > 1e-8 {
+            unsafe { pattern.SetValue(desired) }.map_err(failed)?;
+        }
     }
-    let after = unsafe { pattern.CurrentValue() }.map_err(failed)?;
+    let after = if action == "get" {
+        before
+    } else {
+        stable_value(
+            || unsafe { pattern.CurrentValue() }.map_err(failed),
+            |current| (*current - desired).abs() <= 1e-8,
+            "UI_RANGE_VALUE_VERIFICATION_FAILED",
+        )?
+    };
     Ok(
         json!({"action":action,"method":"RangeValuePattern","valueBefore":before,"valueAfter":after,
         "minimum":minimum,"maximum":maximum,"smallChange":small,"largeChange":large,"isReadOnly":readonly,
-        "verified":(after-desired).abs()<=1e-8,"scrolledIntoView":false}),
+        "verified":true,"scrolledIntoView":false}),
     )
 }
 
@@ -920,6 +1021,24 @@ mod tests {
     use windows::{Win32::UI::WindowsAndMessaging::*, core::w};
 
     #[test]
+    fn value_verification_requires_consecutive_matching_reads() {
+        let mut reads = [25, 1, 25, 25, 25].into_iter();
+        assert_eq!(
+            stable_value(|| Ok(reads.next().unwrap()), |value| *value == 25, "TEST").unwrap(),
+            25
+        );
+        assert!(reads.next().is_none());
+        let mut reads = [25, 1].into_iter();
+        let error = stable_value(
+            || Ok(reads.next().unwrap_or(1)),
+            |value| *value == 25,
+            "UI_VALUE_VERIFICATION_FAILED",
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "UI_VALUE_VERIFICATION_FAILED");
+    }
+
+    #[test]
     fn native_edit_control_can_be_read_and_updated_without_focusing_other_windows() {
         if std::env::var("AGENTBRIDGE_TEST_DIRECT_DESKTOP").as_deref() != Ok("1") {
             return;
@@ -927,6 +1046,16 @@ mod tests {
         let (handle_tx, handle_rx) = mpsc::channel();
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let fixture = std::thread::spawn(move || unsafe {
+            use windows::Win32::UI::Controls::{
+                ICC_BAR_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
+            };
+            assert!(
+                InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+                    dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+                    dwICC: ICC_BAR_CLASSES,
+                })
+                .as_bool()
+            );
             let window = CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 w!("STATIC"),
@@ -956,8 +1085,23 @@ mod tests {
                 None,
                 None,
             );
+            let slider = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("msctls_trackbar32"),
+                w!("AgentBridge slider"),
+                WS_CHILD | WS_VISIBLE,
+                10,
+                48,
+                230,
+                30,
+                Some(window),
+                Some(HMENU(32usize as *mut std::ffi::c_void)),
+                None,
+                None,
+            )
+            .unwrap();
             if child.is_ok() {
-                let _ = handle_tx.send(desktop::hex(window));
+                let _ = handle_tx.send((desktop::hex(window), desktop::hex(slider)));
                 let mut message = MSG::default();
                 while matches!(stop_rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
                     while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
@@ -970,7 +1114,7 @@ mod tests {
             let _ = DestroyWindow(window);
             child.unwrap();
         });
-        let window = handle_rx.recv_timeout(Duration::from_secs(4)).unwrap();
+        let (window, slider) = handle_rx.recv_timeout(Duration::from_secs(4)).unwrap();
         let mut args = json!({"windowHandle":window,"controlType":"Edit","focusWindow":false});
         let read = execute("UiGetValueCommand", args.clone());
         args["value"] = json!("đã sửa");
@@ -982,6 +1126,21 @@ mod tests {
             json!({"windowHandle":window,"controlType":"Edit",
             "path":"F:\\fixture\\tệp.txt","focusWindow":false}),
         );
+        let numeric = execute(
+            "UiSetValueCommand",
+            json!({
+                "windowHandle":window,"controlType":"Slider","value":"25","focusWindow":false
+            }),
+        );
+        let native_position = unsafe {
+            SendMessageW(
+                desktop::handle(&slider).unwrap(),
+                WM_USER, // TBM_GETPOS in the Windows SDK.
+                None,
+                None,
+            )
+        }
+        .0;
         let _ = stop_tx.send(());
         fixture.join().unwrap();
         assert_eq!(read.unwrap()["value"], "initial");
@@ -992,5 +1151,9 @@ mod tests {
         let dialog = dialog.unwrap();
         assert_eq!(dialog["verified"], true);
         assert_eq!(dialog["submitted"], false);
+        let numeric = numeric.unwrap();
+        assert_eq!(numeric["writeMethod"], "RangeValuePattern");
+        assert_eq!(numeric["verified"], true);
+        assert_eq!(native_position, 25);
     }
 }

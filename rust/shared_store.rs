@@ -16,6 +16,8 @@ use uuid::Uuid;
 
 const PAIRING_LIFETIME: Duration = Duration::from_secs(300);
 const MAX_DEVICES: usize = 32;
+const INVITE_LIFETIME: Duration = Duration::from_secs(600);
+const MAX_GRANTS: usize = 32;
 
 pub fn default_path() -> PathBuf {
     crate::control_center::rust_data().join("SharedGateway/devices.json")
@@ -35,6 +37,47 @@ pub struct Device {
     pub device_name: String,
     pub owner: Owner,
     token_hash: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    grants: Vec<Grant>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Read,
+    Write,
+    Develop,
+}
+
+impl Role {
+    pub fn permits(self, access: crate::tools::Access) -> bool {
+        use crate::tools::Access;
+        match access {
+            Access::Read => true,
+            Access::Write => matches!(self, Self::Write | Self::Develop),
+            _ => self == Self::Develop,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Grant {
+    pub grant_id: String,
+    pub account: Owner,
+    pub role: Role,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceAccess {
+    pub role: Role,
+    grant_id: Option<String>,
+}
+
+impl DeviceAccess {
+    pub fn is_owner(&self) -> bool {
+        self.grant_id.is_none()
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -59,9 +102,26 @@ struct Pending {
     claim: Option<(Owner, String)>,
 }
 
+struct Invite {
+    id: String,
+    device_id: String,
+    role: Role,
+    expires: Instant,
+    claim: Option<(Owner, String)>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InviteStatus<'a> {
+    invite_id: &'a str,
+    role: Role,
+    claimed_account: Option<&'a Owner>,
+}
+
 pub struct Store {
     state: State,
     pending: HashMap<String, Pending>,
+    invites: HashMap<String, Invite>,
     path: PathBuf,
     pairing_window: (Instant, u8),
     _lock: File,
@@ -92,6 +152,7 @@ impl Store {
         Ok(Self {
             state,
             pending: HashMap::new(),
+            invites: HashMap::new(),
             path: path.to_owned(),
             pairing_window: (Instant::now(), 0),
             _lock: lock,
@@ -177,6 +238,7 @@ impl Store {
             device_name: pending.device_name.clone(),
             owner: owner.clone(),
             token_hash: pending.token_hash.clone(),
+            grants: Vec::new(),
         });
         self.save(next)?;
         self.pending.remove(&code);
@@ -194,7 +256,165 @@ impl Store {
         self.state
             .devices
             .iter()
-            .filter(move |device| &device.owner == owner)
+            .filter(move |device| device.access(owner).is_some())
+    }
+
+    pub fn access(&self, caller: &Owner, id: &str) -> Option<DeviceAccess> {
+        self.state
+            .devices
+            .iter()
+            .find(|device| device.device_id == id)?
+            .access(caller)
+    }
+
+    pub fn contains_device(&self, id: &str) -> bool {
+        self.state
+            .devices
+            .iter()
+            .any(|device| device.device_id == id)
+    }
+
+    pub fn grants(&self, caller: &Owner, id: &str) -> Option<&[Grant]> {
+        let device = self
+            .state
+            .devices
+            .iter()
+            .find(|device| device.device_id == id && &device.owner == caller)?;
+        Some(&device.grants)
+    }
+
+    pub fn pending_invites(&self, owner: &Owner, id: &str) -> Option<Vec<InviteStatus<'_>>> {
+        self.grants(owner, id)?;
+        let mut invites: Vec<_> = self
+            .invites
+            .values()
+            .filter(|invite| invite.device_id == id && invite.expires > Instant::now())
+            .map(|invite| InviteStatus {
+                invite_id: &invite.id,
+                role: invite.role,
+                claimed_account: invite.claim.as_ref().map(|(account, _)| account),
+            })
+            .collect();
+        invites.sort_by_key(|invite| invite.invite_id);
+        Some(invites)
+    }
+
+    pub fn invite(&mut self, owner: &Owner, id: &str, role: Role) -> Option<(String, String, u64)> {
+        self.prune();
+        let grants = self.grants(owner, id)?;
+        if grants.len() >= MAX_GRANTS
+            || self.invites.len() >= 512
+            || self
+                .invites
+                .values()
+                .filter(|invite| invite.device_id == id)
+                .count()
+                >= 8
+        {
+            return None;
+        }
+        let code = random_hex::<16>();
+        let invite_id = Uuid::new_v4().to_string();
+        self.invites.insert(
+            hash(&code),
+            Invite {
+                id: invite_id.clone(),
+                device_id: id.into(),
+                role,
+                expires: Instant::now() + INVITE_LIFETIME,
+                claim: None,
+            },
+        );
+        Some((invite_id, code, INVITE_LIFETIME.as_secs()))
+    }
+
+    pub fn claim_invite(&mut self, account: &Owner, code: &str) -> Option<(String, String)> {
+        self.prune();
+        if self.devices(account).count() >= MAX_DEVICES {
+            return None;
+        }
+        let key = hash(&code.to_ascii_uppercase());
+        let invite = self.invites.get(&key)?;
+        if self.access(account, &invite.device_id).is_some() {
+            return None;
+        }
+        let invite = self.invites.get_mut(&key)?;
+        let (claimed, proof) = invite
+            .claim
+            .get_or_insert_with(|| (account.clone(), random_hex::<16>()));
+        (claimed == account).then(|| (invite.id.clone(), proof.clone()))
+    }
+
+    pub fn confirm_invite(
+        &mut self,
+        owner: &Owner,
+        invite_id: &str,
+        proof: &str,
+        approved_device: Option<&str>,
+    ) -> Result<Option<Grant>> {
+        self.prune();
+        let Some((key, invite)) = self
+            .invites
+            .iter()
+            .find(|(_, invite)| invite.id == invite_id)
+        else {
+            return Ok(None);
+        };
+        if approved_device.is_some_and(|device| device != invite.device_id) {
+            return Ok(None);
+        }
+        let Some((account, expected)) = &invite.claim else {
+            return Ok(None);
+        };
+        let Some(grants) = self.grants(owner, &invite.device_id) else {
+            return Ok(None);
+        };
+        if grants.len() >= MAX_GRANTS
+            || self.devices(account).count() >= MAX_DEVICES
+            || self.access(account, &invite.device_id).is_some()
+            || !same(expected, &proof.to_ascii_uppercase())
+        {
+            return Ok(None);
+        }
+        let mut next = self.state.clone();
+        let device = next
+            .devices
+            .iter_mut()
+            .find(|device| device.device_id == invite.device_id)
+            .unwrap();
+        let grant = Grant {
+            grant_id: Uuid::new_v4().to_string(),
+            account: account.clone(),
+            role: invite.role,
+        };
+        device.grants.push(grant.clone());
+        let key = key.clone();
+        self.save(next)?;
+        self.invites.remove(&key);
+        Ok(Some(grant))
+    }
+
+    pub fn revoke_grant(&mut self, owner: &Owner, id: &str, grant_id: &str) -> Result<bool> {
+        let mut next = self.state.clone();
+        let Some(device) = next
+            .devices
+            .iter_mut()
+            .find(|device| device.device_id == id && &device.owner == owner)
+        else {
+            return Ok(false);
+        };
+        let Some(grant) = device
+            .grants
+            .iter()
+            .find(|grant| grant.grant_id == grant_id)
+        else {
+            return Ok(false);
+        };
+        next.preferences
+            .retain(|pref| pref.device_id != id || pref.owner != grant.account);
+        device.grants.retain(|grant| grant.grant_id != grant_id);
+        self.save(next)?;
+        Ok(true)
     }
 
     pub fn preferred(&self, owner: &Owner) -> Option<&str> {
@@ -220,7 +440,10 @@ impl Store {
     }
 
     pub fn revoke(&mut self, owner: &Owner, device_id: &str) -> Result<bool> {
-        if !self.devices(owner).any(|d| d.device_id == device_id) {
+        if !self
+            .access(owner, device_id)
+            .is_some_and(|access| access.is_owner())
+        {
             return Ok(false);
         }
         self.remove(device_id)?;
@@ -238,13 +461,18 @@ impl Store {
     fn prune(&mut self) {
         self.pending
             .retain(|_, pending| pending.expires > Instant::now());
+        self.invites
+            .retain(|_, invite| invite.expires > Instant::now());
     }
 
     fn remove(&mut self, device_id: &str) -> Result<()> {
         let mut next = self.state.clone();
         next.devices.retain(|d| d.device_id != device_id);
         next.preferences.retain(|p| p.device_id != device_id);
-        self.save(next)
+        self.save(next)?;
+        self.invites
+            .retain(|_, invite| invite.device_id != device_id);
+        Ok(())
     }
 
     fn save(&mut self, next: State) -> Result<()> {
@@ -257,6 +485,24 @@ impl Store {
         temporary.persist(&self.path)?;
         self.state = next;
         Ok(())
+    }
+}
+
+impl Device {
+    pub fn access(&self, caller: &Owner) -> Option<DeviceAccess> {
+        if &self.owner == caller {
+            return Some(DeviceAccess {
+                role: Role::Develop,
+                grant_id: None,
+            });
+        }
+        self.grants
+            .iter()
+            .find(|grant| &grant.account == caller)
+            .map(|grant| DeviceAccess {
+                role: grant.role,
+                grant_id: Some(grant.grant_id.clone()),
+            })
     }
 }
 
@@ -280,6 +526,66 @@ fn same(left: &str, right: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_or_claimed_invite_cannot_be_used_by_another_account() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("devices.json");
+        let mut store = Store::open(&path)?;
+        let identity = |subject: &str| Owner {
+            issuer: "https://test.example/".into(),
+            subject: subject.into(),
+        };
+        let owner = identity("owner");
+        let recipient = identity("recipient");
+        let stranger = identity("stranger");
+        let token = random_hex::<32>();
+        let (pairing, device) = store.start("DINER", &token).unwrap();
+        let confirmation = store.claim(&owner, &pairing).unwrap();
+        assert!(store.confirm(&device, &pairing, &confirmation, &token)?);
+        let legacy_store = fs::read_to_string(&path)?;
+        assert!(!legacy_store.contains("\"Grants\""));
+        drop(store);
+        let mut store = Store::open(&path)?;
+        assert!(store.authenticates(&device, &token));
+
+        let (id, code, _) = store.invite(&owner, &device, Role::Read).unwrap();
+        let (_, proof) = store.claim_invite(&recipient, &code).unwrap();
+        assert!(store.claim_invite(&stranger, &code).is_none());
+        assert!(
+            store
+                .confirm_invite(&owner, &id, &"0".repeat(32), None)?
+                .is_none()
+        );
+        store.invites.get_mut(&hash(&code)).unwrap().expires = Instant::now();
+        assert!(store.confirm_invite(&owner, &id, &proof, None)?.is_none());
+        assert!(store.claim_invite(&recipient, &code).is_none());
+        assert!(store.access(&recipient, &device).is_none());
+
+        let (id, code, _) = store.invite(&owner, &device, Role::Write).unwrap();
+        let (_, proof) = store.claim_invite(&recipient, &code).unwrap();
+        let issued = store.confirm_invite(&owner, &id, &proof, None)?.unwrap();
+        let old_access = store.access(&recipient, &device).unwrap();
+        assert!(store.revoke_grant(&owner, &device, &issued.grant_id)?);
+        let (id, code, _) = store.invite(&owner, &device, Role::Write).unwrap();
+        let (_, proof) = store.claim_invite(&recipient, &code).unwrap();
+        store.confirm_invite(&owner, &id, &proof, None)?.unwrap();
+        assert_ne!(store.access(&recipient, &device).unwrap(), old_access);
+
+        let (pending, code, _) = store.invite(&owner, &device, Role::Read).unwrap();
+        let (_, proof) = store.claim_invite(&stranger, &code).unwrap();
+        drop(store);
+        let mut store = Store::open(&path)?;
+        assert!(
+            store
+                .confirm_invite(&owner, &pending, &proof, None)?
+                .is_none()
+        );
+        assert!(store.claim_invite(&stranger, &code).is_none());
+        assert!(store.authenticates(&device, &token));
+        assert_eq!(store.access(&recipient, &device).unwrap().role, Role::Write);
+        Ok(())
+    }
 
     #[test]
     fn pairing_persists_and_revocation_is_owner_scoped() -> Result<()> {

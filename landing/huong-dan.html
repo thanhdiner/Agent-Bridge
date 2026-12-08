@@ -1,0 +1,390 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Hướng dẫn tiếng Việt để cài AgentBridge trên Windows, cấu hình ngrok và Auth0, rồi ghép máy với ChatGPT.">
+  <title>AgentBridge | Hướng dẫn cài đặt</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #172033;
+      --muted: #526075;
+      --accent: #2563eb;
+      --accent-dark: #1d4ed8;
+      --rule: #e5e7eb;
+      --wash: #f5f7fa;
+      --sheet: #ffffff;
+      --width: 1120px;
+      --display: "Segoe UI", system-ui, sans-serif;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-padding-top: 1.5rem; }
+    body { margin: 0; background: var(--sheet); color: var(--ink); font: 1.0625rem/1.68 system-ui, "Segoe UI", sans-serif; }
+    h1, h2, h3, p, ol, ul, dl, figure { margin: 0; }
+    h1, h2, h3 { line-height: 1.18; }
+    a { color: var(--accent); text-underline-offset: .2em; }
+    a:hover { color: var(--accent-dark); text-decoration-thickness: 2px; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 5px; }
+    code { padding: .07em .24em; background: var(--wash); border-radius: .18rem; color: var(--ink); font: .87em/1.5 ui-monospace, Consolas, monospace; overflow-wrap: anywhere; }
+    .wrap { width: min(var(--width), calc(100% - 3.5rem)); margin-inline: auto; }
+    .skip { position: absolute; inset: .5rem auto auto .5rem; z-index: 1; transform: translateY(-170%); background: var(--sheet); padding: .55rem 1rem; }
+    .skip:focus { transform: none; }
+    .hero { text-align: center; padding-block: clamp(3rem, 6vw, 5.5rem) clamp(3.25rem, 6vw, 5.75rem); }
+    .eyebrow, .step { color: var(--muted); font-size: .78rem; font-weight: 720; letter-spacing: .085em; text-transform: uppercase; }
+    h1 { max-width: 29ch; font: 720 clamp(2rem, 4vw, 3.3rem)/1.12 var(--display); letter-spacing: -.04em; text-wrap: balance; margin: .9rem auto 1.15rem; }
+    .lead { max-width: 63ch; margin-inline: auto; color: var(--muted); font-size: clamp(1.0625rem, 1.6vw, 1.24rem); }
+    .reading { margin: 0 auto 3rem; }
+    .flow { --connector: #8490a2; --icon-size: 1.6rem; min-width: 0; margin-top: 1.5rem; padding: 1rem 0 .5rem; }
+    .flow figcaption { text-align: center; color: var(--muted); font-size: .87rem; font-weight: 660; }
+    .flow-map { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); row-gap: 1.9rem; max-width: 46rem; margin: 1.4rem auto 0; }
+    .flow ol { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); grid-column: 1 / -1; list-style: none; padding: 0; }
+    .flow-node { position: relative; display: grid; justify-items: center; align-content: start; gap: .45rem; min-width: 0; text-align: center; }
+    .flow-icon { display: block; width: var(--icon-size); height: var(--icon-size); color: var(--accent); }
+    .flow-name { display: block; font-size: .91rem; line-height: 1.35; }
+    .flow small { display: block; color: var(--muted); font-size: .76rem; line-height: 1.4; }
+    .flow-route::before, .flow-route::after, .flow-auth::after { content: ""; position: absolute; }
+    .flow-route::before { top: calc(var(--icon-size) / 2); left: calc(50% + 1.4rem); width: calc(100% - 2.8rem); border-top: 1px solid var(--connector); }
+    .flow-route::after { top: calc(var(--icon-size) / 2 - 2px); left: calc(150% - 1.7rem); width: 5px; height: 5px; border-top: 1px solid var(--connector); border-right: 1px solid var(--connector); transform: rotate(45deg); }
+    .flow-auth { grid-column: 1; }
+    .flow-auth::after { top: calc(100% + .26rem); left: 50%; height: 1.38rem; border-left: 1px dashed var(--connector); }
+    .reading { display: grid; grid-template-columns: 13rem minmax(0, 1fr); align-items: start; }
+    .toc { position: sticky; top: 1rem; padding: 1.65rem 1rem 1.5rem; max-height: calc(100vh - 2rem); overflow: auto; }
+    .toc h2 { font-size: .98rem; padding-inline: .65rem; }
+    .toc ol { display: grid; gap: .18rem; list-style: none; padding: 0; margin-top: .65rem; }
+    .toc a { display: block; font-size: .92rem; line-height: 1.35; padding: .55rem .65rem; border-radius: .33rem; color: var(--ink); text-decoration: none; }
+    .toc a:hover, .toc a:focus-visible { background: var(--wash); text-decoration: underline; }
+    .reading:has(#cai-dat:target) .toc a[href="#cai-dat"],
+    .reading:has(#ngrok:target) .toc a[href="#ngrok"],
+    .reading:has(:is(#auth0,#auth0-values):target) .toc a[href="#auth0"],
+    .reading:has(#oauth:target) .toc a[href="#oauth"],
+    .reading:has(#ghép-máy:target) .toc a[href="#ghép-máy"],
+    .reading:has(#refresh:target) .toc a[href="#refresh"],
+    .reading:has(#kiem-tra:target) .toc a[href="#kiem-tra"] { background: var(--wash); color: var(--accent-dark); }
+    .toc-mobile { display: none; }
+    .guide { padding: 0 clamp(1.25rem, 5vw, 4rem) 1rem; }
+    .guide-title { padding-block: clamp(2.75rem, 6vw, 4.5rem) .5rem; text-align: center; }
+    .guide-title h2 { font: 720 clamp(2rem, 4vw, 3.1rem)/1.15 var(--display); letter-spacing: -.04em; }
+    .chapter {
+      display: grid; grid-template-columns: 3.6rem minmax(0, 1fr) minmax(12rem, .39fr);
+      gap: 1rem clamp(1.3rem, 3vw, 3rem);
+      align-items: start; padding-block: clamp(2rem, 4.2vw, 3.65rem);
+    }
+    .chapter-index { grid-column: 1; grid-row: 1 / span 2; color: var(--muted); font: 300 clamp(2.6rem, 5.8vw, 4.25rem)/.95 var(--display); }
+    .chapter-head { grid-column: 2 / -1; padding-block: .18rem; }
+    .chapter-head .step { margin-bottom: .42rem; }
+    .chapter h3 { font: 720 clamp(1.55rem, 3vw, 2.1rem)/1.17 var(--display); letter-spacing: -.025em; }
+    .chapter-copy { grid-column: 2; }
+    .chapter .margin-note { grid-column: 3; }
+    .chapter-copy, .margin-note { min-width: 0; }
+    .chapter-copy > :is(p, ol, ul) + p { margin-top: .8rem; }
+    .chapter-copy > h4 { font-weight: 720; font-size: 1.12rem; margin: 1.55rem 0 0; line-height: 1.28; }
+    .chapter-copy > h4:first-child { margin-top: .35rem; }
+    .instructions { padding-left: 1.45rem; margin-block: .65rem 0; }
+    .instructions li { padding-left: .18rem; }
+    .instructions li + li { margin-top: .65rem; }
+    .instructions li::marker { color: var(--accent); font-weight: 650; }
+    .margin-note { background: var(--wash); padding: 1rem; margin-top: .45rem; border-radius: .4rem; }
+    .margin-note h3, .margin-note figcaption { font-weight: 720; font-size: .92rem; color: var(--ink); }
+    .margin-note p { margin-top: .65rem; font-size: .94rem; color: var(--muted); }
+    .catalog-total { display: block; font: 700 3.9rem/1 var(--display); letter-spacing: -.05em; color: var(--accent); margin-top: .35rem; }
+    .values { margin-top: .65rem; font-size: .92rem; line-height: 1.5; }
+    .values div + div { margin-top: .6rem; }
+    .values dt { font-weight: 650; }
+    .values dd { margin: .14rem 0 0; }
+    .oauth-map { list-style: none; padding: 0; font-size: .91rem; }
+    .oauth-map li { padding-block: .67rem; }
+    .oauth-map li + li { border-top: 1px solid var(--rule); }
+    .oauth-map small { display: block; color: var(--muted); font-size: .81rem; }
+    .note { background: var(--wash); padding: .85rem 1rem; border-radius: .4rem; margin-top: 1.35rem; }
+    .sources { font-size: .91rem; color: var(--muted); margin-top: 1rem; }
+    details { border-top: 1px solid var(--rule); padding: .72rem 0; }
+    details:first-of-type { margin-top: 1.25rem; }
+    details p { margin-top: .42rem; color: var(--muted); }
+    summary { cursor: pointer; color: var(--accent); font-weight: 650; width: fit-content; }
+    .hash { display: block; margin-top: .45rem; overflow-wrap: anywhere; }
+    footer { background: var(--wash); padding-block: 1.45rem; color: var(--muted); font-size: .91rem; }
+    footer .wrap { display: flex; gap: .6rem 2rem; justify-content: space-between; flex-wrap: wrap; }
+    @media (max-width: 900px) {
+      .reading { display: block; }
+      .toc { position: static; padding: .55rem 1rem; max-height: none; overflow: visible; border-bottom: 1px solid var(--rule); }
+      .toc-desktop { display: none; }
+      .toc-mobile { display: block; margin: 0 !important; border: 0; padding: 0; }
+      .toc-mobile summary { padding: .5rem .65rem; }
+    }
+    @media (max-width: 800px) {
+      .wrap { width: calc(100% - 2.5rem); }
+      .reading { width: min(var(--width), calc(100% - 2rem)); }
+      .chapter { grid-template-columns: 2.35rem minmax(0,1fr); column-gap: .9rem; }
+      .chapter .margin-note { grid-column: 2; }
+      .margin-note { max-width: 35rem; margin-top: .8rem; }
+    }
+    @media (max-width: 460px) {
+      .reading { width: 100%; }
+      .hero { padding-bottom: 3.5rem; }
+      .chapter { column-gap: .55rem; grid-template-columns: 1.65rem minmax(0,1fr); }
+      .chapter-index { font-size: 2.4rem; }
+      .flow-map { grid-template-columns: minmax(0,1fr) minmax(0,.75fr); column-gap: 1.6rem; }
+      .flow ol { grid-column: 1; grid-row: 1; grid-template-columns: minmax(0,1fr); gap: 1.35rem; }
+      .flow-node { grid-template-columns: var(--icon-size) minmax(0,1fr); justify-items: start; text-align: left; }
+      .flow-route::before { width: 0; height: .96rem; top: calc(100% + .12rem); left: calc(var(--icon-size) / 2); border-top: 0; border-left: 1px solid var(--connector); }
+      .flow-route::after { top: calc(100% + .78rem); left: calc(var(--icon-size) / 2 - 2px); transform: rotate(135deg); }
+      .flow-auth { grid-column: 2; grid-row: 1; align-self: start; }
+      .flow-auth::after { top: calc(var(--icon-size) / 2); left: -1.34rem; width: 1rem; height: 0; border-left: 0; border-top: 1px dashed var(--connector); }
+    }
+    @media (max-width: 350px) {
+      .wrap { width: calc(100% - 1.8rem); }
+      .toc ol { grid-template-columns: minmax(0,1fr); }
+    }
+  </style>
+</head>
+<body id="dau-trang">
+  <a class="skip" href="#noi-dung">Bỏ qua đến nội dung</a>
+  <main id="noi-dung">
+    <section class="hero" aria-labelledby="tieu-de">
+      <div class="wrap">
+          <p class="eyebrow">Hướng dẫn cài đặt · 0.1.1-rc.3</p>
+          <h1 id="tieu-de">Kết nối ChatGPT với máy Windows</h1>
+          <p class="lead">AgentBridge là cầu nối để ChatGPT dùng công cụ trên máy bạn qua MCP, từ đọc tệp và làm việc với Git đến điều khiển ứng dụng Windows, theo quyền bạn cấp.</p>
+      </div>
+    </section>
+    <div class="reading wrap">
+    <nav class="toc" id="muc-luc" aria-label="Mục lục">
+        <div class="toc-desktop"><h2 id="toc-title">Mục lục</h2>
+        <ol>
+          <li><a href="#cai-dat">Yêu cầu và cài đặt</a></li>
+          <li><a href="#ngrok">Domain ngrok</a></li>
+          <li><a href="#auth0">Tenant và API Auth0</a></li>
+          <li><a href="#oauth">OAuth client ChatGPT</a></li>
+          <li><a href="#ghép-máy">Ghép máy và Full Access</a></li>
+          <li><a href="#refresh">Preset 60 ngày</a></li>
+          <li><a href="#kiem-tra">Kiểm tra và xử lý lỗi</a></li>
+        </ol></div>
+        <details class="toc-mobile"><summary>Mục lục</summary><ol>
+          <li><a href="#cai-dat">Yêu cầu và cài đặt</a></li>
+          <li><a href="#ngrok">Domain ngrok</a></li>
+          <li><a href="#auth0">Tenant và API Auth0</a></li>
+          <li><a href="#oauth">OAuth client ChatGPT</a></li>
+          <li><a href="#ghép-máy">Ghép máy và Full Access</a></li>
+          <li><a href="#refresh">Preset 60 ngày</a></li>
+          <li><a href="#kiem-tra">Kiểm tra và xử lý lỗi</a></li>
+        </ol></details>
+    </nav>
+
+    <article class="guide" aria-labelledby="guide-title">
+      <header class="guide-title">
+        <h2 id="guide-title">Thiết lập AgentBridge</h2>
+      </header>
+      <section id="cai-dat" class="chapter">
+        <span class="chapter-index" aria-hidden="true">1</span>
+        <header class="chapter-head">
+          <h3>Yêu cầu và cài đặt</h3>
+        </header>
+        <div class="chapter-copy">
+          <h4>Trước khi cài</h4>
+          <ul class="instructions">
+            <li>Windows 10 phiên bản 2004 trở lên hoặc Windows 11, x64. Installer chạy theo người dùng và không cần Rust SDK hay .NET runtime.</li>
+            <li>Cần Internet để tải dependency và kết nối dịch vụ. Luồng ngrok chạy trên chính máy Windows, không cần mua domain hay thuê VPS. Giữ máy, Gateway và tunnel online khi dùng ChatGPT.</li>
+            <li>Full MCP cần ChatGPT web trên workspace Business hoặc Enterprise/Edu và quyền tạo plugin MCP. Business yêu cầu admin hoặc owner. Enterprise/Edu có thể cấp quyền cho thành viên qua RBAC. Gói Pro hỗ trợ kết nối giới hạn đọc/truy xuất theo tài liệu OpenAI.</li>
+          </ul>
+          <p class="sources"><a href="https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt">Quyền và các gói ChatGPT theo OpenAI</a></p>
+          <p class="note"><strong>Kiểm tra quyền trước khi tạo tài khoản dịch vụ.</strong> Mở ChatGPT web trong workspace sẽ dùng và tìm <strong>Plugins → + → Add custom MCP server</strong>. Nếu thiếu tùy chọn này, kiểm tra quyền tạo plugin MCP với quản trị viên workspace trước khi làm các bước ngrok và Auth0.</p>
+          <h4>Cài RC.3 trên Windows</h4>
+          <ol class="instructions">
+            <li>Lấy bộ cài x64 <strong>0.1.1-rc.3</strong> chưa ký từ người quản lý dự án. Khi trang nằm trong thư mục <code>landing</code> của repo có sẵn artifact, mở <a href="../artifacts/inno-rust/0.1.1-rc.3/AgentBridge-Rust-Setup-win-x64.exe">installer cục bộ (7,87 MiB)</a> và <a href="../artifacts/inno-rust/0.1.1-rc.3/SHA256SUMS.txt">tệp SHA-256</a>. Nếu chỉ nhận file HTML này, hãy xin kèm bộ cài và checksum.</li>
+            <li>Đối chiếu SHA-256 với tệp SHA-256 đi kèm đúng bộ cài RC.3 trước khi chạy. Có thể dùng PowerShell nếu cần kiểm tra checksum, còn quy trình cài và ghép máy thực hiện trong giao diện.
+              <code class="hash">Get-FileHash -Algorithm SHA256 .\AgentBridge-Rust-Setup-win-x64.exe</code>
+
+            </li>
+            <li>Giữ <strong>Full Pack</strong> mặc định. Dự trù khoảng 50 MiB tải xuống nếu đã có Chrome hoặc Edge, Git và PowerShell 7, hoặc tới khoảng 450 MiB khi cần các gói dự phòng. Chọn <strong>Core</strong> nếu muốn bỏ qua lượt tải dependency.</li>
+            <li>Từ Start, mở <strong>AgentBridge Self-host Setup</strong>. Trong ứng dụng AgentBridge, có thể mở lại từ <strong>Thiết lập self-host</strong>.</li>
+          </ol>
+        </div>
+        <aside class="margin-note" aria-labelledby="full-pack-title">
+            <h3 id="full-pack-title">Catalog chuẩn của Full Pack</h3>
+            <strong class="catalog-total">181</strong>
+            <p>94 tool tích hợp · 87 tool external</p>
+            <p>RC.3 đã khớp 181 tên trên Gateway loopback. Tool được quảng bá theo dependency và quyền thực tế. GitHub cần token riêng cho kho riêng, tìm kiếm code và thao tác ghi.</p>
+          </aside>
+      </section>
+
+      <section id="ngrok" class="chapter">
+        <span class="chapter-index" aria-hidden="true">2</span>
+        <header class="chapter-head">
+          <h3>Dùng domain miễn phí ngrok</h3>
+        </header>
+        <div class="chapter-copy">
+          <ol class="instructions">
+            <li>Đăng ký tài khoản của bạn và mở <strong>Your Authtoken</strong>. Dán agent authtoken vào Wizard. Để trống ô Gateway URL để dùng domain phát triển được cấp.</li>
+            <li>Bấm <strong>Tìm URL và kiểm tra</strong>. Wizard dò ngrok, thử cài qua WinGet nếu thiếu, mở tunnel tạm để kiểm tra HTTPS và tự điền URL Gateway lẫn URL <code>/mcp</code>.</li>
+            <li>Nếu cài tự động không được, tải ngrok chính thức cho Windows rồi chọn <code>ngrok.exe</code> trong Wizard. Nếu cần chỉ định domain, mở trang <strong>Domains</strong>, sao chép địa chỉ HTTPS và chạy lại kiểm tra.</li>
+          </ol>
+          <p><strong>Khi nào qua bước tiếp theo?</strong> Wizard đã xác nhận HTTPS và có URL kết thúc bằng <code>/mcp</code>. Bấm <strong>Tiếp tục</strong> để cấu hình Auth0. Lượt kiểm tra này dùng tunnel tạm. Gateway được khởi động ở bước Auth0.</p>
+          <p>Thay domain minh họa bằng domain thật Wizard tìm được. Gói Free có một development domain, 20.000 HTTP request và 1 GB dữ liệu gửi ra mỗi tháng. Nút <strong>Tra domain qua API</strong> dùng ngrok Cloud API token riêng có <code>domains:read</code>. Kiểm tra tunnel mặc định chỉ cần agent authtoken.</p>
+          <p class="sources"><a href="https://dashboard.ngrok.com/signup">Đăng ký ngrok</a> · <a href="https://dashboard.ngrok.com/get-started/your-authtoken">Your Authtoken</a> · <a href="https://dashboard.ngrok.com/domains">Domains</a> · <a href="https://ngrok.com/download/windows">ngrok cho Windows</a> · <a href="https://ngrok.com/docs/pricing-limits/free-plan-limits">Giới hạn gói Free</a></p>
+          <figure class="flow">
+            <figcaption>Sơ đồ kết nối minh họa</figcaption>
+            <div class="flow-map">
+              <div class="flow-node flow-auth">
+                <svg class="flow-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="10" width="12" height="10" rx="2"/><path d="M9 10V7a3 3 0 0 1 6 0v3m-3 4v2"/></svg>
+                <span><strong class="flow-name">Auth0</strong><small>Xác thực OAuth cho ChatGPT</small></span>
+              </div>
+              <ol aria-label="Luồng yêu cầu MCP">
+                <li class="flow-node flow-route">
+                  <svg class="flow-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-7l-4 4v-4H6a2 2 0 0 1-2-2z"/><path d="M8 10h8"/></svg>
+                  <span><strong class="flow-name">ChatGPT web</strong><small>Gửi yêu cầu MCP</small></span>
+                </li>
+                <li class="flow-node flow-route">
+                  <svg class="flow-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8.5 16 6a3 3 0 0 1 4 4l-3 3a3 3 0 0 1-4 0M10.5 15.5 8 18a3 3 0 0 1-4-4l3-3a3 3 0 0 1 4 0m-2 4 6-6"/></svg>
+                  <span><strong class="flow-name">ngrok HTTPS</strong><small>Địa chỉ công khai</small></span>
+                </li>
+                <li class="flow-node">
+                  <svg class="flow-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="12" rx="2"/><path d="M9 21h6m-3-4v4"/></svg>
+                  <span><strong class="flow-name">AgentBridge</strong><small>Gateway và agent trên Windows</small></span>
+                </li>
+              </ol>
+            </div>
+          </figure>
+        </div>
+        <aside class="margin-note">
+            <h3>Ví dụ URL sau khi tìm domain</h3>
+            <dl class="values" aria-label="Ví dụ URL ngrok">
+            <div><dt>Gateway URL</dt><dd><code>https://may-thu.example.com</code></dd></div>
+            <div><dt>URL MCP</dt><dd><code>https://may-thu.example.com/mcp</code></dd></div>
+          </dl>
+          </aside>
+      </section>
+
+      <section id="auth0" class="chapter">
+        <span class="chapter-index" aria-hidden="true">3</span>
+        <header class="chapter-head">
+          <h3>Tạo tenant và API Auth0</h3>
+        </header>
+        <div class="chapter-copy">
+          <h4>Tạo tenant và cho phép tham số resource</h4>
+          <ol class="instructions">
+            <li>Đăng ký Auth0 và vào Dashboard. Nếu chưa có tenant, mở menu tên tenant → <strong>Create tenant</strong>, nhập tên, chọn vùng và tạo. Dán <strong>Domain</strong> của tenant vào ô <strong>Domain/issuer Auth0</strong> trong Wizard. Có thể xem domain ở <strong>Settings → General</strong> hoặc <strong>Settings</strong> của ứng dụng Auth0.</li>
+            <li>Trong Auth0 mở <strong>Settings → Advanced</strong>, bật <strong>Resource Parameter Compatibility Profile</strong> ở chế độ <strong>Compatibility</strong> nếu giao diện có lựa chọn. Lưu thay đổi nếu được hỏi.</li>
+          </ol>
+          <h4>Tạo API và khai báo scope</h4>
+          <ol class="instructions" start="3">
+            <li>Trong Wizard bấm <strong>Sao chép URL /mcp</strong>. Trong Auth0 vào <strong>Applications → APIs → Create API</strong>, điền tên và Identifier, chọn <strong>RS256</strong> rồi bấm <strong>Create</strong>. Giữ nguyên URL đã sao chép, kể cả đường dẫn <code>/mcp</code>.</li>
+            <li>Mở tab <strong>Permissions</strong>, dùng <strong>Add Permission</strong> để thêm riêng từng scope trong mục <a href="#auth0-values">Thông tin cần điền</a>. Wizard có nút sao chép từng giá trị.</li>
+          </ol>
+          <h4>Giới hạn ứng dụng được truy cập</h4>
+          <ol class="instructions" start="5">
+            <li>Vào <strong>Settings → Application Access Policy</strong> của API. Chọn <strong>Per-app authorization</strong> cho <strong>User-Delegated Access</strong> và <strong>No apps allowed</strong> cho <strong>Client Access</strong>. Lưu lại. Quay về Wizard, bấm <strong>Xác nhận, lưu và chạy</strong>.</li>
+          </ol>
+          <p class="sources"><a href="https://auth0.com/signup">Đăng ký Auth0</a> · <a href="https://manage.auth0.com/dashboard/">Auth0 Dashboard</a> · <a href="https://auth0.com/docs/get-started/apis/register-apis">Tạo API</a> · <a href="https://support.auth0.com/center/s/article/mcp-audience-error-with-auth0">Resource Compatibility</a> · <a href="https://auth0.com/blog/developers-guide-api-access-policies-auth0/">Chính sách truy cập</a></p>
+        </div>
+        <aside class="margin-note" id="auth0-values">
+            <h3>Thông tin cần điền</h3>
+            <dl class="values" aria-label="Giá trị cho Auth0 API">
+            <div><dt>Issuer mẫu</dt><dd><code>https://may-thu.us.auth0.com/</code></dd></div>
+            <div><dt>Name</dt><dd><code>AgentBridge MCP</code></dd></div>
+            <div><dt>Identifier mẫu</dt><dd><code>https://may-thu.example.com/mcp</code></dd></div>
+            <div><dt>Signing Algorithm</dt><dd><code>RS256</code></dd></div>
+            <div><dt>Permissions</dt><dd><code>devices:pair</code> <code>files:read</code> <code>files:write</code> <code>dev:execute</code></dd></div>
+          </dl>
+          </aside>
+      </section>
+
+      <section id="oauth" class="chapter">
+        <span class="chapter-index" aria-hidden="true">4</span>
+        <header class="chapter-head">
+          <h3>Đăng ký OAuth client và kết nối</h3>
+        </header>
+        <div class="chapter-copy">
+          <h4>Lấy callback từ ChatGPT</h4>
+          <p>Đăng nhập workspace bằng tài khoản ChatGPT. Khi được chuyển sang trang Auth0 để cấp quyền cho plugin, dùng người dùng thuộc tenant Auth0 đã chọn. Đây là hai lần đăng nhập ở hai dịch vụ.</p>
+          <ol class="instructions">
+            <li>Trên ChatGPT web, chọn đúng workspace rồi mở <strong>Plugins → + → Add custom MCP server</strong>. Nhập tên, dán URL từ <strong>Sao chép URL /mcp</strong>, chọn <strong>OAuth</strong> và tùy chọn dùng client đã đăng ký trước nếu có. Với giao diện cũ, vào <strong>Workspace settings → Apps → Create</strong>.</li>
+            <li>Sao chép URI callback từ chính kết nối ChatGPT. URI có thể theo dạng <code>https://chatgpt.com/connector/oauth/{callback_id}</code> hoặc <code>https://chatgpt.com/connector_platform_oauth_redirect</code>. Dán vào ô <strong>Callback từ ChatGPT</strong> trong Wizard. Dùng đúng URL ChatGPT hiển thị.</li>
+          </ol>
+          <p class="note"><strong>Nếu màn hình tạo plugin chưa hiện callback:</strong> Tìm URI trong trang quản lý của chính kết nối MCP theo hướng dẫn OpenAI. Nếu bạn chưa lấy được URI hoặc workspace chưa có tùy chọn client đăng ký trước, dừng ở bước này để kiểm tra quyền và giao diện. Callback có mã riêng phải được sao chép nguyên văn.</p>
+          <h4>Đăng ký ứng dụng trên Auth0</h4>
+          <ol class="instructions" start="3">
+            <li>Trong Auth0 vào <strong>Applications → Applications → Create Application</strong>, đặt tên <code>AgentBridge ChatGPT</code>, chọn <strong>Single Page Web Applications</strong> rồi tạo. Trong <strong>Settings → Application URIs → Allowed Callback URLs</strong>, dán nguyên callback và lưu.</li>
+            <li>Vào <strong>Settings → Advanced Settings → Grant Types</strong>, giữ <strong>Authorization Code</strong>. Ở <strong>Credentials</strong>, nếu có <strong>Application Authentication Method</strong>, chọn <strong>None</strong> cho public client. ChatGPT dùng PKCE <code>S256</code>, được công bố qua OAuth discovery. Chỉ sao chép <strong>Client ID</strong> sang ChatGPT.</li>
+          </ol>
+          <h4>Cấp scope và bật tài khoản đăng nhập</h4>
+          <ol class="instructions" start="5">
+            <li>Mở <strong>Applications → APIs → AgentBridge MCP → Application Access</strong>. Ở hàng ứng dụng ChatGPT, chọn <strong>Edit</strong> trong <strong>User-Delegated Access</strong> và cấp bốn scope đã tạo. Nếu API bật RBAC, gán quyền tương ứng cho người dùng trong Auth0.</li>
+            <li>Vào <strong>Authentication → Database → connection → Applications</strong> và bật ứng dụng ChatGPT trên connection sẽ dùng. Nếu chưa có người dùng, vào <strong>User Management → Users → Create User</strong>, chọn đúng connection (thường là <code>Username-Password-Authentication</code>) và hoàn tất xác minh nếu hệ thống yêu cầu.</li>
+          </ol>
+          <h4>Hoàn tất kết nối trên ChatGPT</h4>
+          <ol class="instructions" start="7">
+            <li>Quay lại ChatGPT, điền Client ID, xác nhận cảnh báo và chọn <strong>Create as a plugin</strong> hoặc nút kết nối đang hiển thị. Khi thấy <strong>Connect</strong> hoặc <strong>Authorize</strong>, đăng nhập bằng người dùng Auth0 vừa chuẩn bị.</li>
+          </ol>
+          <p class="sources"><a href="https://chatgpt.com/">ChatGPT web</a> · <a href="https://developers.openai.com/plugins/build/auth">Callback và OAuth theo OpenAI</a> · <a href="https://auth0.com/docs/manage-users/user-accounts/create-users">Tạo người dùng Auth0</a></p>
+        </div>
+        <figure class="margin-note">
+            <figcaption>Ba giá trị chuyển giữa các trang</figcaption>
+            <ol class="oauth-map">
+              <li><strong>URL MCP</strong><small>Wizard → ChatGPT và Auth0 API Identifier</small></li>
+              <li><strong>Callback</strong><small>ChatGPT → Auth0 Allowed Callback URLs</small></li>
+              <li><strong>Client ID</strong><small>Auth0 Application → ChatGPT</small></li>
+            </ol>
+          </figure>
+      </section>
+
+      <section id="ghép-máy" class="chapter">
+        <span class="chapter-index" aria-hidden="true">5</span>
+        <header class="chapter-head">
+          <h3>Ghép máy và bật Full Access</h3>
+        </header>
+        <div class="chapter-copy">
+          <ol class="instructions">
+            <li>Trong Wizard, mở bước <strong>Kết nối ChatGPT và ghép máy</strong>, bấm <strong>Kiểm tra kết nối</strong> rồi <strong>Tạo mã ghép</strong> khi nút sáng. Chọn <strong>Sao chép mã</strong>. Mã có hạn 5 phút.</li>
+            <li>Trong một cuộc trò chuyện đã chọn đúng plugin AgentBridge, nhập: <q>Dùng công cụ <code>device_pair</code> để ghép máy với mã [dán mã từ Wizard] và trả lại mã xác nhận.</q> Dán <strong>mã xác nhận ChatGPT trả về</strong> vào ô <strong>Mã xác nhận từ ChatGPT</strong> trên Windows, rồi bấm <strong>Xác nhận ghép máy</strong>. Hỏi ChatGPT <q>Dùng <code>device_list</code> để xem máy đã ghép có online không.</q> Bạn có thể thử đọc tệp mẫu <code>hello.txt</code>.</li>
+            <li>Trên Windows, chọn <strong>Bật Full Access…</strong> và xác nhận một lần nếu muốn cấp quyền dùng toàn bộ công cụ máy hỗ trợ. Quyền này có thể cho phép đọc và sửa tệp, điều khiển desktop hoặc chạy PowerShell, trong phạm vi OAuth, quyền Windows và chính sách chia sẻ.</li>
+            <li>Bấm <strong>Kiểm tra từng provider</strong>. Dùng <strong>Sửa/Cài Full Pack…</strong> khi thiếu dependency. Sau khi agent kết nối lại, làm mới danh sách tool từ trang quản lý kết nối ChatGPT.</li>
+          </ol>
+        </div>
+      </section>
+
+      <section id="refresh" class="chapter">
+        <header class="chapter-head">
+          <p class="step">Tùy chọn</p>
+          <h3>Cấu hình refresh token 60 ngày</h3>
+        </header>
+        <div class="chapter-copy">
+          <p>Bản cài RC.3 dùng các bước thủ công dưới đây. Nút <strong>Áp dụng 60 ngày…</strong> thuộc source Wizard cập nhật sau bản đóng gói RC.3.</p>
+          <ol class="instructions">
+            <li><strong>Applications → APIs → AgentBridge MCP → Settings</strong>. Đặt <strong>Token Expiration</strong> chính thành <code>86400</code> giây (24 giờ), bật <strong>Allow Offline Access</strong> và lưu.</li>
+            <li><strong>Applications → Applications → AgentBridge ChatGPT → Settings → Advanced Settings → Grant Types</strong>. Giữ <strong>Authorization Code</strong>, bật <strong>Refresh Token</strong> (<code>refresh_token</code>) và lưu.</li>
+            <li>Trong <strong>Settings → Refresh Token Rotation</strong>, bật <strong>Rotation</strong>. Vào <strong>Refresh Token Expiration</strong>, bật <strong>Set Maximum Refresh Token Lifetime</strong> và <strong>Set Idle Refresh Token Lifetime</strong>, nhập <code>5184000</code> giây cho mỗi trường rồi lưu.</li>
+          </ol>
+          <p><strong>Tenant đã dùng:</strong> Giữ API, Client ID và người dùng Auth0 đã ghép. Hạn tuyệt đối của refresh token hữu hạn thường được chốt lúc cấp. Nếu cần bộ token theo preset mới, authorize lại kết nối ChatGPT một lần bằng cùng người dùng Auth0.</p>
+          <p class="sources"><a href="https://auth0.com/docs/secure/tokens/refresh-tokens/get-refresh-tokens">Yêu cầu offline_access</a> · <a href="https://auth0.com/docs/secure/tokens/refresh-tokens/configure-refresh-token-expiration">Thời hạn Refresh Token</a> · <a href="https://auth0.com/docs/secure/tokens/refresh-tokens/configure-refresh-token-rotation">Refresh Token Rotation</a></p>
+        </div>
+        <aside class="margin-note">
+            <h3>Giới hạn của preset</h3>
+            <p><strong>60 ngày là giới hạn cấu hình ở Auth0.</strong> Chưa xác minh ChatGPT thực sự xin <code>offline_access</code> và thực hiện refresh trên kết nối này. Trên tenant/workspace thử, kiểm tra tham số <code>scope</code> của <code>/authorize</code> và đối chiếu sự kiện <code>sertft</code> trong <strong>Monitoring → Logs</strong> sau khi access token hết hạn. Chỉ ghi nhận kết quả, tránh lưu token hay bản ghi mạng chứa thông tin đăng nhập.</p>
+          </aside>
+      </section>
+
+      <section id="kiem-tra" class="chapter">
+        <header class="chapter-head">
+          <h3>Kiểm tra và xử lý lỗi</h3>
+        </header>
+        <div class="chapter-copy">
+          <ul class="instructions">
+            <li><strong>Gateway:</strong> Wizard xác nhận HTTPS, health, OAuth metadata và đường WebSocket. Metadata tại <code>/.well-known/oauth-protected-resource/mcp</code> có resource là URL <code>/mcp</code>, issuer đúng và bốn scope. Yêu cầu MCP không mang token trả <code>401</code> và header <code>WWW-Authenticate</code> chứa URL metadata trong <code>resource_metadata</code>.</li>
+            <li><strong>Agent:</strong> <code>device_list</code> thấy đúng máy online và Wizard hiển thị trạng thái từng provider.</li>
+          </ul>
+          <details><summary>Tunnel offline hoặc sai URL</summary><p>Kiểm tra domain trong ngrok và agent authtoken. Nếu Gateway đã dừng, bấm <strong>Chạy lại Gateway</strong> rồi <strong>Kiểm tra kết nối</strong>.</p></details>
+          <details><summary>Sai audience hoặc callback</summary><p>Đối chiếu Identifier với URL <code>/mcp</code> và bật Resource Parameter Compatibility Profile đúng tenant. Với callback, sao chép lại từ đúng kết nối ChatGPT rồi kiểm tra Allowed Callback URLs, Authorization Code, public client None và discovery <code>S256</code>.</p></details>
+          <details><summary>Đăng nhập bị từ chối hoặc thiếu tool</summary><p>Kiểm tra ứng dụng được bật trên connection, bốn scope trong User-Delegated Access và quyền người dùng nếu bật RBAC. Sau khi sửa, authorize lại nếu cần. Kiểm tra Full Access và dependency rồi làm mới tool list.</p></details>
+          <details><summary>Không ghép được hoặc phiên hết sớm</summary><p>Tạo mã ghép mới nếu quá 5 phút và dùng đúng người dùng Auth0. Nếu phiên hết sớm, kiểm tra <code>offline_access</code>, Refresh Token grant và sự kiện đổi token. Khi nhận <code>invalid_grant</code>, kết nối lại bằng cùng người dùng.</p></details>
+          <p class="note"><strong>Phạm vi xác minh:</strong> Installer RC.3 và catalog đã được thử trên Windows cô lập. OAuth, pairing và đổi token đã được kiểm thử bằng fixture loopback. Đăng nhập, ghép máy, làm mới catalog và refresh token trên ChatGPT thật vẫn cần tenant/workspace thử được cấp quyền.</p>
+        </div>
+      </section>
+    </article>
+    </div>
+  </main>
+  <footer>
+    <div class="wrap"><span>Đọc hướng dẫn offline. Các trang dịch vụ và thiết lập trực tuyến cần Internet.</span><a href="#dau-trang">Về đầu trang ↑</a></div>
+  </footer>
+</body>
+</html>

@@ -4,6 +4,7 @@ use std::{
     mem::size_of,
     path::PathBuf,
     sync::mpsc,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -34,6 +35,7 @@ use crate::{
     control_center as backend, external,
     files::Workspaces,
     gui_data::{self, Catalog, Row, Source, ToolGroup},
+    gui_handoff::{self, Handoff, HostActivation, Launch, Listener},
     gui_pages::{self, Page, Pages},
 };
 
@@ -54,10 +56,12 @@ const COLLAPSE_GROUPS: u16 = 115;
 const COMMAND: u32 = WM_APP + 1;
 const TRAY: u32 = WM_APP + 2;
 const RESTORE: u32 = WM_APP + 3;
+const HOST_HANDOFF: u32 = WM_APP + 4;
 const HIDE: u16 = 118;
 const EXTERNAL_SELECT: u16 = 120;
 const EXTERNAL_TOGGLE: u16 = 121;
 const EXTERNAL_DISCOVER: u16 = 122;
+const SETUP: u16 = 123;
 const TRAY_OPEN: usize = 1;
 const TRAY_EXIT: usize = 2;
 const LOADING_TIMER: usize = 1;
@@ -97,15 +101,31 @@ pub fn run(
     host_shared: bool,
 ) -> Result<()> {
     crate::desktop::enable_physical_coordinates();
+    let handoff = Handoff::new(&backend::rust_data().join("instance-locks/control-center.lock"))?;
+    let requested = host_shared
+        .then(|| gui_handoff::origin(&endpoint))
+        .transpose()?;
+    let _instance = match handoff.launch(requested.as_ref())? {
+        Launch::Owner(lock) => lock,
+        Launch::Existing | Launch::Forwarded => {
+            restore_existing(hidden)?;
+            return Ok(());
+        }
+    };
     unsafe {
         if let Ok(existing) = FindWindowW(CLASS, None) {
+            ensure!(
+                !host_shared,
+                "An older AgentBridge GUI is running without Shared host handoff"
+            );
             if !hidden {
                 PostMessageW(Some(existing), RESTORE, WPARAM(0), LPARAM(0))?;
             }
             return Ok(());
         }
-        let shared_host = host_shared
-            .then(|| backend::SharedHost::start(&endpoint))
+        let shared_host = requested
+            .as_ref()
+            .map(|origin| backend::SharedHost::start(origin.as_str()))
             .transpose()?;
         let control_types = INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -167,45 +187,80 @@ pub fn run(
                 return Err(error);
             }
         };
-        view.shared_host = shared_host;
-        if view.shared_host.is_some() {
-            let _ = SetTimer(Some(window), SHARED_HOST_TIMER, 10_000, None);
+        let wake_window = window.0 as usize;
+        view.host_handoff = Some(
+            match handoff.listen(move || {
+                PostMessageW(
+                    Some(HWND(wake_window as *mut _)),
+                    HOST_HANDOFF,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+                .is_ok()
+            }) {
+                Ok(listener) => listener,
+                Err(error) => {
+                    let _ = DestroyWindow(window);
+                    return Err(error);
+                }
+            },
+        );
+        if let (Some(origin), Some(host)) = (requested, shared_host)
+            && let Err(error) = view.activate_host(origin, |_| Ok(host))
+        {
+            let _ = DestroyWindow(window);
+            return Err(error);
         }
         let show_window = !hidden || view.tray.is_none();
         VIEW.with(|slot| *slot.borrow_mut() = Some(view));
-        if show_window {
-            let _ = ShowWindow(window, SW_SHOWNORMAL);
-            // A hidden startup console must not hide the application window.
-            SetWindowPos(
-                window,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW,
-            )?;
-        }
-        let _ = PostMessageW(
-            Some(window),
-            COMMAND,
-            WPARAM(gui_pages::NAV as usize),
-            LPARAM(0),
-        );
+        let result = (|| {
+            if show_window {
+                let _ = ShowWindow(window, SW_SHOWNORMAL);
+                // A hidden startup console must not hide the application window.
+                SetWindowPos(
+                    window,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW,
+                )?;
+            }
+            let _ = PostMessageW(
+                Some(window),
+                COMMAND,
+                WPARAM(gui_pages::NAV as usize),
+                LPARAM(0),
+            );
 
-        let mut message = MSG::default();
-        loop {
-            match GetMessageW(&mut message, None, 0, 0).0 {
-                0 => break,
-                -1 => bail!("Windows message loop stopped unexpectedly"),
-                _ if IsDialogMessageW(window, &message).as_bool() => {}
-                _ => {
-                    let _ = TranslateMessage(&message);
-                    DispatchMessageW(&message);
+            let mut message = MSG::default();
+            loop {
+                match GetMessageW(&mut message, None, 0, 0).0 {
+                    0 => break Ok(()),
+                    -1 => bail!("Windows message loop stopped unexpectedly"),
+                    _ if IsDialogMessageW(window, &message).as_bool() => {}
+                    _ => {
+                        let _ = TranslateMessage(&message);
+                        DispatchMessageW(&message);
+                    }
                 }
             }
-        }
+        })();
         VIEW.with(|slot| slot.borrow_mut().take());
+        result
+    }
+}
+
+fn restore_existing(hidden: bool) -> Result<()> {
+    if !hidden {
+        for _ in 0..20 {
+            if let Ok(existing) = unsafe { FindWindowW(CLASS, None) } {
+                unsafe { PostMessageW(Some(existing), RESTORE, WPARAM(0), LPARAM(0))? };
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
     Ok(())
 }
@@ -231,6 +286,7 @@ unsafe extern "system" fn window_proc(
                     | COLLAPSE_GROUPS
                     | EXTERNAL_TOGGLE
                     | EXTERNAL_DISCOVER
+                    | SETUP
             ) || (TOOL_ACTION..TOOL_ACTION + 4).contains(&id)
                 || (gui_pages::NAV..gui_pages::NAV + 5).contains(&id)
                 || (gui_pages::ACTION..gui_pages::ACTION + 6).contains(&id))
@@ -327,10 +383,13 @@ unsafe extern "system" fn window_proc(
         }
         WM_TIMER if wparam.0 == SHARED_HOST_TIMER => {
             update(|view| {
-                if let Some(host) = &mut view.shared_host
-                    && let Err(error) = host.keep_running()
-                {
-                    view.notice = error.to_string();
+                if let Some(host) = view.shared_host.host_mut() {
+                    if let Err(error) = host.keep_running() {
+                        view.notice = error.to_string();
+                    }
+                    if host.is_setup_managed() {
+                        view.pages.refresh_setup_worker(host.endpoint());
+                    }
                 }
             });
             LRESULT(0)
@@ -386,6 +445,10 @@ unsafe extern "system" fn window_proc(
             restore(window);
             LRESULT(0)
         }
+        HOST_HANDOFF => {
+            update(View::accept_host_handoff);
+            LRESULT(0)
+        }
         TRAY if lparam.0 as u32 == WM_LBUTTONDBLCLK => {
             restore(window);
             LRESULT(0)
@@ -409,6 +472,7 @@ unsafe extern "system" fn window_proc(
         }
         WM_DESTROY => {
             update(|view| {
+                view.host_handoff.take();
                 view.tray.take();
             });
             unsafe {
@@ -453,6 +517,7 @@ struct Controls {
     desktop: HWND,
     assignments: Vec<HWND>,
     hide: HWND,
+    setup: HWND,
 }
 
 struct RenderedTool {
@@ -517,7 +582,9 @@ struct View {
     applying: bool,
     startup_gateway: String,
     tray: Option<Tray>,
-    shared_host: Option<backend::SharedHost>,
+    shared_host: HostActivation<backend::SharedHost>,
+    host_handoff: Option<Listener>,
+    startup_desktop: bool,
 }
 
 impl View {
@@ -570,6 +637,7 @@ impl View {
                 })
                 .collect::<Result<_>>()?,
             hide: child(w!("BUTTON"), "Ẩn xuống khay", BUTTON_STYLE, HIDE)?,
+            setup: child(w!("BUTTON"), "Thiết lập self-host", BUTTON_STYLE, SETUP)?,
             desktop: child(
                 w!("BUTTON"),
                 "Cho phép điều khiển desktop",
@@ -651,13 +719,64 @@ impl View {
             applying: false,
             startup_gateway: endpoint.trim().to_owned(),
             tray: Tray::new(window, icon),
-            shared_host: None,
+            shared_host: HostActivation::default(),
+            host_handoff: None,
+            startup_desktop: desktop,
         };
         view.apply_control_fonts();
         view.sync_external_choices();
         view.pages.start_paired_worker(endpoint, desktop);
         view.layout();
         Ok(view)
+    }
+
+    fn activate_host(
+        &mut self,
+        origin: url::Url,
+        start: impl FnOnce(&url::Url) -> Result<backend::SharedHost>,
+    ) -> Result<()> {
+        let window = self.window;
+        let activated = self.shared_host.activate(origin.clone(), |origin| {
+            let host = start(origin)?;
+            ensure!(
+                unsafe { SetTimer(Some(window), SHARED_HOST_TIMER, 10_000, None) } != 0,
+                "Cannot start Shared Gateway supervision timer"
+            );
+            Ok(host)
+        })?;
+        if activated {
+            if gui_handoff::origin(&self.startup_gateway).ok().as_ref() != Some(&origin) {
+                self.pages
+                    .start_paired_worker(origin.as_str(), self.startup_desktop);
+            }
+            if let Some(host) = self.shared_host.host_mut()
+                && let Err(error) = host.keep_running()
+            {
+                self.notice = error.to_string();
+            }
+        }
+        Ok(())
+    }
+
+    fn accept_host_handoff(&mut self) {
+        let Some(request) = self
+            .host_handoff
+            .as_ref()
+            .and_then(|listener| listener.requests.try_recv().ok())
+        else {
+            return;
+        };
+        if request.reply.is_closed() {
+            return;
+        }
+        let result = self.activate_host(request.origin, |origin| {
+            backend::SharedHost::start(origin.as_str())
+        });
+        if let Err(error) = &result {
+            self.notice = error.to_string();
+            self.repaint();
+        }
+        let _ = request.reply.send(result.is_ok());
     }
 
     fn set_fonts(&mut self) {
@@ -691,6 +810,7 @@ impl View {
             c.table,
             c.copy,
             c.desktop,
+            c.setup,
         ]
         .into_iter()
         .chain(c.assignments.iter().copied())
@@ -756,6 +876,7 @@ impl View {
         let right = width - CONTENT_PADDING;
         visible(c.hide, self.tray.is_some());
         position(c.hide, 14, height - 51, SIDEBAR_WIDTH - 28, 32);
+        position(c.setup, 14, height - 91, SIDEBAR_WIDTH - 28, 32);
         if overview {
             position(
                 c.endpoint_label,
@@ -851,6 +972,18 @@ impl View {
         for control in [self.controls.expand_groups, self.controls.collapse_groups] {
             let _ = unsafe { EnableWindow(control, has_groups) };
         }
+        let shared = self.mode == Source::Gateway && self.gateway.shared;
+        let _ = unsafe { EnableWindow(self.controls.filter, !shared) };
+        send_text(
+            self.controls.copy,
+            WM_SETTEXT,
+            0,
+            if shared {
+                "Sao chép URL MCP"
+            } else {
+                "Lưu và sao chép MCP"
+            },
+        );
     }
 
     fn current(&self) -> &Catalog {
@@ -1109,6 +1242,12 @@ impl View {
                 .set_groups_open(self.controls.table, id == EXPAND_GROUPS),
             COPY => self.copy_config(),
             HIDE => visible(self.window, false),
+            SETUP => {
+                if let Err(error) = crate::setup::launch() {
+                    self.notice = error.to_string();
+                    self.repaint();
+                }
+            }
             id if id == TOOL_ACTION + 3 => self.load_gateway(true),
             _ => {}
         }
@@ -1234,6 +1373,9 @@ impl View {
             Ok(catalog) => {
                 let changed = self.gateway.assignments != catalog.assignments;
                 self.gateway = catalog;
+                if self.gateway.shared && self.mode == Source::Gateway {
+                    send(self.controls.filter, CB_SETCURSEL, 0, 0);
+                }
                 if self.applying {
                     self.draft = None;
                     "Đã áp dụng phân bổ công cụ vào Gateway.".into()
@@ -1269,7 +1411,11 @@ impl View {
 
     fn show_rows(&mut self) {
         let search = read(self.controls.search).trim().to_lowercase();
-        let filter = send(self.controls.filter, CB_GETCURSEL, 0, 0);
+        let filter = if self.current().shared {
+            0
+        } else {
+            send(self.controls.filter, CB_GETCURSEL, 0, 0)
+        };
         let table = self.controls.table;
         self.tool_list.remember_groups(table);
         let mut grouped_rows: BTreeMap<&ToolGroup, Vec<(&Row, &str, &str)>> = BTreeMap::new();
@@ -1376,6 +1522,26 @@ impl View {
     }
 
     fn copy_config(&mut self) {
+        if self.mode == Source::Gateway && self.gateway.shared {
+            let result = (|| -> Result<()> {
+                let endpoint = read(self.controls.endpoint);
+                anyhow::ensure!(
+                    endpoint.trim() == self.catalog_url,
+                    "Chọn Làm mới sau khi đổi địa chỉ Gateway."
+                );
+                let url = crate::compat::validate_url(endpoint.trim())?.join("mcp")?;
+                arboard::Clipboard::new()
+                    .and_then(|mut clipboard| clipboard.set_text(url.as_str()))
+                    .context("Không sao chép được URL MCP")?;
+                Ok(())
+            })();
+            self.notice = result.map_or_else(
+                |error| error.to_string(),
+                |_| "Đã sao chép URL MCP của Gateway Shared.".into(),
+            );
+            self.repaint();
+            return;
+        }
         let result = (|| -> Result<()> {
             let exe = std::env::current_exe()?;
             let endpoint = read(self.controls.endpoint);
@@ -1567,7 +1733,18 @@ impl View {
     fn paint_tools(&self, draw: &Draw, width: i32, height: i32) {
         let gateway = self.mode == Source::Gateway;
         let catalog = self.current();
-        let cards: Vec<_> = if gateway {
+        let cards: Vec<_> = if catalog.shared {
+            let external = catalog
+                .tools
+                .iter()
+                .filter(|row| matches!(row.group, ToolGroup::External(_)))
+                .count();
+            vec![
+                ("Tổng công cụ", catalog.tools.len()),
+                ("Công cụ tích hợp", catalog.tools.len() - external),
+                ("External MCP", external),
+            ]
+        } else if gateway {
             let active = catalog.tools.iter().filter(|row| row.enabled).count();
             let count = |shard| {
                 catalog

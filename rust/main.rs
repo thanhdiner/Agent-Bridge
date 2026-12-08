@@ -11,11 +11,16 @@ mod gateway;
 mod git;
 mod gui;
 mod gui_data;
+mod gui_handoff;
 mod gui_pages;
+mod lifecycle;
 mod mcp;
+mod native_external;
 mod powershell;
 mod process_supervisor;
 mod project;
+mod setup;
+mod setup_pack;
 mod shared;
 mod shared_agents;
 mod shared_auth;
@@ -40,6 +45,7 @@ Usage:
   agentbridge gateway [--config PATH] [--root PATH | --write-root PATH] [--desktop]
   agentbridge shared-server
   agentbridge pair --gateway-url HTTPS_URL
+  agentbridge setup
   agentbridge compat [--config PATH] [--gateway-url URL]
   agentbridge catalog [--config PATH] [--gateway-url URL]
   agentbridge gui [--config PATH] [--gateway-url URL] [--hidden] [--host-shared]
@@ -51,6 +57,7 @@ stdio     Start a local MCP server over standard input and output.
 gateway   Register this Rust worker with the existing Gateway over SignalR.
 shared-server   Run the Rust MCP Gateway with Auth0 and device pairing.
 pair      Pair this Windows account to a Shared Gateway.
+setup     Open the Windows self-host Setup Wizard.
 compat    Serve all enabled Gateway tools to a stdio MCP client.
 catalog   Count the tools exported by the Gateway A, B, and Android shards.
 --gateway-url  Base URL of the existing Gateway (default http://127.0.0.1:5227).
@@ -62,8 +69,22 @@ catalog   Count the tools exported by the Gateway A, B, and Android shards.
 --host-shared Start the local Gateway and ngrok using shared-host.json.
 ";
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let supervised_gateway = env::var_os(lifecycle::PARENT_PIPE_ENV).is_some()
+        && env::args_os().nth(1).is_some_and(|mode| mode == "gateway");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(run());
+    if supervised_gateway {
+        // Finished or disconnected agents should not outlive the GUI because
+        // an already-started synchronous tool call is blocked in the OS.
+        runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+    }
+    result
+}
+
+async fn run() -> Result<()> {
     let mut args = env::args_os().peekable();
     args.next();
     let interactive =
@@ -85,6 +106,11 @@ async fn main() -> Result<()> {
                     bail!("shared-server is configured through environment variables");
                 }
                 return shared::run().await;
+            }
+            "setup" => {
+                args.next();
+                anyhow::ensure!(args.next().is_none(), "Use setup without arguments");
+                return setup::run();
             }
             "mcp" | "stdio" | "gateway" | "compat" | "catalog" | "gui" | "pair" => {
                 mode = first.to_owned();
@@ -168,7 +194,19 @@ async fn main() -> Result<()> {
                 "Use filesystem and desktop options with stdio or gateway. The Gateway catalog uses Gateway permissions."
             );
         }
-        let gateway_url = if from_profile {
+        let managed_host = if mode == "gui"
+            && config_path.is_none()
+            && gateway_url.is_none()
+            && !config.gateway.has_configured_url()
+        {
+            setup::load_host()?
+        } else {
+            None
+        };
+        let gateway_url = if let Some(host) = managed_host {
+            host_shared = true;
+            host.public_origin
+        } else if from_profile {
             config.gateway.resolve_profile_url()
         } else if mode == "gui" && gateway_url.is_none() && !config.gateway.has_configured_url() {
             let paired = shared_profile::Profile::load()?;

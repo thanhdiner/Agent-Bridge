@@ -1,0 +1,71 @@
+[
+  {
+    "name": "chrome-devtools.lighthouse_audit",
+    "description": "Get Lighthouse scores, failing audits, and the DOM nodes they flag for accessibility, SEO, best practices, and agentic browsing. Full reports are saved to disk. This excludes performance. For performance audits, run performance_start_trace",
+    "inputSchema": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "pageId": {
+          "type": "number",
+          "description": "Targets a specific page by ID."
+        },
+        "mode": {
+          "default": "navigation",
+          "description": "\"navigation\" reloads & audits. \"snapshot\" analyzes current state.",
+          "type": "string",
+          "enum": [
+            "navigation",
+            "snapshot"
+          ]
+        },
+        "device": {
+          "default": "desktop",
+          "description": "Device to emulate.",
+          "type": "string",
+          "enum": [
+            "desktop",
+            "mobile"
+          ]
+        },
+        "outputDirPath": {
+          "description": "Directory for reports. If omitted, uses temporary files.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pageId"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "category": "debugging",
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "playwright.browser_run_code_unsafe",
+    "description": "Run a Playwright code snippet. Unsafe: executes arbitrary JavaScript in the Playwright server process and is RCE-equivalent.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "code": {
+          "description": "A JavaScript function containing Playwright code to execute. It will be invoked with a single argument, page, which you can use for any page interaction. For example: `async (page) => { await page.getByRole('button', { name: 'Submit' }).click(); return await page.title(); }`",
+          "type": "string"
+        },
+        "filename": {
+          "description": "Load code from the specified file. Relative file names are resolved against the workspace root. If both code and filename are provided, code will be ignored.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Run Playwright code (unsafe)",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": true
+    }
+  }
+]

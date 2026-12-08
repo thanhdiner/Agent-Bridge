@@ -141,7 +141,12 @@ pub fn authorize(allowlist: &BTreeSet<String>, command: &str, input: &Value) -> 
         required.push("select_page");
     }
     match command {
-        "VisualRegressionCompareCommand" => required.push("take_screenshot"),
+        "VisualRegressionCompareCommand" => {
+            required.push("take_screenshot");
+            if !input["pageId"].is_i64() {
+                required.push("list_pages");
+            }
+        }
         "BrowserExtensionInspectCommand" => {
             required.extend([
                 "evaluate_script",

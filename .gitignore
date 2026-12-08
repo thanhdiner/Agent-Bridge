@@ -45,3 +45,15 @@ scripts/installer/payload/
 # Rust build outputs
 /target/
 /agentbridge.local.json
+
+# Local diagnostics and self-host profiles
+/.tmp*/
+/.playwright-mcp/
+/fixture.jpeg
+*.log
+*.exe
+/shared-gateway.dat
+/shared-host.json
+/oauth-client.json
+/full-access-device
+/devices.json

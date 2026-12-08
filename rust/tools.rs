@@ -21,6 +21,10 @@ impl ToolError {
         self.code
     }
 
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
+
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
@@ -568,8 +572,8 @@ pub static TOOLS: &[Tool] = &[
         "screen_click",
         "ScreenClickCommand",
         DesktopWrite,
-        "Click physical screen coordinates inside the specified foreground window.",
-        "expectedForegroundWindowHandle:s x:i y:i monitorIndex:i? button:s? clickCount:i? expectedProcessId:i? expectedWindowTitle:s?"
+        "Click physical screen coordinates inside the expected foreground window. For a separate Windows Start Menu, Start Search or taskbar target from window_list, also supply its expectedHitWindowHandle and expectedProcessId.",
+        "expectedForegroundWindowHandle:s x:i y:i monitorIndex:i? button:s? clickCount:i? expectedProcessId:i? expectedWindowTitle:s? expectedHitWindowHandle:s?"
     ),
     tool!(
         "screen_double_click",
@@ -828,6 +832,17 @@ impl Agent {
 
     pub(crate) fn enable_fixed_drives(&mut self, cache: std::path::PathBuf) {
         self.workspaces.enable_fixed_drives(cache);
+    }
+
+    pub(crate) fn use_setup_workspace(&mut self, path: std::path::PathBuf) -> anyhow::Result<()> {
+        self.workspaces = Workspaces::new(vec![crate::files::WorkspaceConfig {
+            alias: "onboarding".into(),
+            path,
+            writable: false,
+            description: Some("AgentBridge onboarding (read only)".into()),
+        }])?;
+        self.desktop = false;
+        Ok(())
     }
 
     pub async fn execute(self: &Arc<Self>, tool: &'static Tool, args: Value) -> ToolResult {
@@ -1256,7 +1271,7 @@ mod tests {
             let second = call(&agent, "app_resolve", json!({"appId":"Notepad"}))
                 .await
                 .unwrap();
-            assert_eq!(second["cacheHit"], true);
+            assert_eq!(second["cacheHit"], first["executablePath"].is_string());
             assert_eq!(second["executablePath"], first["executablePath"]);
         }
         let guarded = call(
@@ -1267,6 +1282,312 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(guarded.code(), "PROCESS_KILL_PROTECTED");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires packaged ChatGPT and the running portable Twinkle Tray on Windows"]
+    async fn installed_codex_and_running_twinkle_tray_are_resolved() -> anyhow::Result<()> {
+        let agent = Arc::new(Agent::new(Workspaces::new(vec![])?, true));
+        let aumid = "OpenAI.Codex_2p2nqsd0c76g0!App";
+        for name in ["Codex", "ChatGPT", aumid] {
+            let output = call(&agent, "app_resolve", json!({"appId":name}))
+                .await
+                .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            assert_eq!(output["applicationUserModelId"], aumid);
+            assert_eq!(output["source"], "start-menu-package");
+        }
+        let opened = call(
+            &agent,
+            "app_open",
+            json!({"appId":"Codex","timeoutMs":4000}),
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        assert_eq!(opened["applicationUserModelId"], aumid);
+        assert_eq!(opened["launch"]["windowFound"], true, "{opened}");
+        let running = call(&agent, "app_resolve", json!({"appId":"Twinkle Tray"}))
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        assert_eq!(running["source"], "running-application");
+        assert_eq!(running["canLaunch"], false);
+        assert_eq!(
+            call(
+                &agent,
+                "app_open",
+                json!({"appId":"Twinkle Tray","focusIfRunning":false})
+            )
+            .await
+            .unwrap_err()
+            .code(),
+            "APP_EXECUTABLE_NOT_ALLOWED"
+        );
+        let open = call(&agent, "app_open", json!({"appId":"Twinkle Tray"})).await;
+        match open {
+            Ok(result) => {
+                assert_eq!(result["focusedExisting"], true);
+                assert_eq!(result["launch"]["started"], false);
+            }
+            Err(error) => assert_eq!(error.code(), "APP_WINDOW_NOT_FOUND", "{error:?}"),
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the interactive Windows desktop and an installed ChatGPT package"]
+    async fn desktop_clicks_start_and_opens_a_packaged_app() -> anyhow::Result<()> {
+        use anyhow::{Context, ensure};
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+        let agent = Arc::new(Agent::new(Workspaces::new(vec![])?, true));
+        let foreground = || desktop::hex(unsafe { GetForegroundWindow() });
+        let bounds_point = |item: &Value| -> anyhow::Result<(i64, i64)> {
+            let bounds = &item["bounds"];
+            let w = bounds["width"].as_i64().context("control width")?;
+            let h = bounds["height"].as_i64().context("control height")?;
+            ensure!(w > 0 && h > 0, "control is outside the visible area");
+            Ok((
+                bounds["x"].as_i64().context("control x")? + w / 2,
+                bounds["y"].as_i64().context("control y")? + h / 2,
+            ))
+        };
+        desktop::enable_physical_coordinates();
+        let app = call(
+            &agent,
+            "app_resolve",
+            json!({"appId":"ChatGPT","refresh":true}),
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        ensure!(
+            app["source"] == "start-menu-package",
+            "Packaged ChatGPT resolution: {app}"
+        );
+        let invalid = call(
+            &agent,
+            "app_open",
+            json!({"appId":"ChatGPT","arguments":["unsupported"]}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(invalid.code(), "INVALID_REQUEST");
+        let existing = call(&agent, "window_list", json!({}))
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        if let Some(shell) = existing["windows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|entry| {
+                entry["isForeground"] == true
+                    && matches!(
+                        entry["shellSurface"].as_str(),
+                        Some("startMenu" | "startSearch")
+                    )
+            })
+        {
+            call(
+                &agent,
+                "ui_hotkey",
+                json!({"windowHandle":shell["windowHandle"],
+                "keys":"ESC","focusWindow":false}),
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        let mut start_at = None;
+        for _ in 0..12 {
+            let listing = call(&agent, "window_list", json!({"maxWindows":1000}))
+                .await
+                .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            let previous = foreground();
+            for taskbar in listing["windows"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|entry| entry["shellSurface"] == "taskbar")
+            {
+                let found = call(&agent, "ui_find", json!({
+                    "windowHandle":taskbar["windowHandle"],"automationId":"StartButton","maxDepth":16
+                })).await.map_err(|error| anyhow::anyhow!("{error:?}"))?;
+                if let Some(point) = found["matches"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find_map(|button| bounds_point(button).ok())
+                {
+                    start_at = Some((taskbar.clone(), point, previous.clone()));
+                    break;
+                }
+            }
+            if start_at.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let (taskbar, (x, y), previous) =
+            start_at.context("visible Windows taskbar Start button")?;
+        ensure!(
+            taskbar["windowHandle"] != previous,
+            "fixture requires a separate foreground window"
+        );
+        let mut click = json!({"expectedForegroundWindowHandle":previous,"x":x,"y":y});
+        let rejected = call(&agent, "screen_click", click.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(rejected.code(), "SCREEN_HIT_TARGET_MISMATCH");
+        click["expectedHitWindowHandle"] = taskbar["windowHandle"].clone();
+        click["expectedProcessId"] = json!(0);
+        assert_eq!(
+            call(&agent, "screen_click", click.clone())
+                .await
+                .unwrap_err()
+                .code(),
+            "INVALID_REQUEST"
+        );
+        click["expectedProcessId"] = taskbar["processId"].clone();
+        let opened = call(&agent, "screen_click", click.clone())
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        assert_eq!(opened["guard"]["shellSurface"], "taskbar");
+        eprintln!(
+            "Taskbar click verified HWND {} and foreground {}",
+            taskbar["windowHandle"], previous
+        );
+
+        let mut active_shell = None;
+        for _ in 0..25 {
+            let listing = call(&agent, "window_list", json!({}))
+                .await
+                .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            if let Some(entry) = listing["windows"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|entry| {
+                    entry["isForeground"] == true
+                        && matches!(
+                            entry["shellSurface"].as_str(),
+                            Some("startMenu" | "startSearch")
+                        )
+                })
+            {
+                active_shell = Some(entry.clone());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let start = active_shell.context("Start or Search HWND after taskbar click")?;
+        assert_eq!(
+            call(&agent, "screen_click", click)
+                .await
+                .unwrap_err()
+                .code(),
+            "SCREEN_FOREGROUND_MISMATCH"
+        );
+        eprintln!(
+            "{} visible and foreground as {}",
+            start["shellSurface"], start["windowHandle"]
+        );
+
+        let (search, query) = if start["shellSurface"] == "startSearch" {
+            (start, "ChatGPT")
+        } else {
+            call(
+                &agent,
+                "ui_hotkey",
+                json!({"windowHandle":start["windowHandle"],"keys":"C","focusWindow":false}),
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            let mut search = None;
+            for _ in 0..25 {
+                let listing = call(&agent, "window_list", json!({}))
+                    .await
+                    .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+                if let Some(entry) =
+                    listing["windows"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|entry| {
+                            entry["shellSurface"] == "startSearch" && entry["isForeground"] == true
+                        })
+                {
+                    search = Some(entry.clone());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            (search.context("Start Search foreground HWND")?, "hatGPT")
+        };
+        call(
+            &agent,
+            "ui_type_text",
+            json!({"windowHandle":search["windowHandle"],"text":query,"focusWindow":false}),
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        let mut clicked = false;
+        for _ in 0..25 {
+            let found = call(
+                &agent,
+                "ui_find",
+                json!({"windowHandle":search["windowHandle"],
+                "nameContains":"ChatGPT","maxDepth":14}),
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            if let Some((x, y)) = found["matches"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|item| matches!(item["controlType"].as_str(), Some("Button" | "ListItem")))
+                .find_map(|item| bounds_point(item).ok())
+            {
+                let result = call(
+                    &agent,
+                    "screen_click",
+                    json!({
+                        "expectedForegroundWindowHandle":search["windowHandle"],
+                        "expectedProcessId":search["processId"],"x":x,"y":y
+                    }),
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+                assert_eq!(result["clicked"], true);
+                clicked = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        ensure!(
+            clicked,
+            "ChatGPT did not appear as a clickable Start search result"
+        );
+        for _ in 0..25 {
+            let listing = call(&agent, "window_list", json!({}))
+                .await
+                .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            if listing["windows"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|entry| entry["processName"] == "ChatGPT" && entry["isForeground"] == true)
+            {
+                let reopened = call(&agent, "app_open", json!({"appId":app["applicationUserModelId"],"waitForWindow":true,"timeoutMs":5000})).await.map_err(|error| anyhow::anyhow!("{error:?}"))?;
+                ensure!(
+                    reopened["launch"]["windowFound"] == true,
+                    "app_open did not verify its packaged window: {reopened}"
+                );
+                eprintln!(
+                    "ChatGPT opened via the Start search result and app_open verified the packaged window"
+                );
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        anyhow::bail!("ChatGPT did not become the foreground app after clicking the result");
     }
 
     #[tokio::test]

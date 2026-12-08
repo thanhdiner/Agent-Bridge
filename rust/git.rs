@@ -151,9 +151,11 @@ impl<'a> Repo<'a> {
         ] {
             files::metadata(&git_dir.join(name))?;
         }
-        let executable = executable(Path::new("git.exe")).ok_or_else(|| {
-            ToolError::new("GIT_NOT_AVAILABLE", "Git is not installed on this device")
-        })?;
+        let executable = executable(Path::new("git.exe"))
+            .or_else(|| crate::external::installed_dependency("git"))
+            .ok_or_else(|| {
+                ToolError::new("GIT_NOT_AVAILABLE", "Git is not installed on this device")
+            })?;
         let repo = Self {
             executable,
             root,

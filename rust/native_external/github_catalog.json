@@ -1,0 +1,1007 @@
+[
+  {
+    "name": "github-mcp.create_or_update_file",
+    "description": "Create or update a single file in a GitHub repository",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "owner": {
+          "type": "string",
+          "description": "Account or organization that owns the repository."
+        },
+        "repo": {
+          "type": "string",
+          "description": "Repository name."
+        },
+        "path": {
+          "type": "string",
+          "description": "Repository-relative file or directory path."
+        },
+        "content": {
+          "type": "string",
+          "description": "Raw UTF-8 file content."
+        },
+        "message": {
+          "type": "string"
+        },
+        "branch": {
+          "type": "string",
+          "description": "Branch name."
+        },
+        "sha": {
+          "type": "string",
+          "description": "Git object SHA."
+        }
+      },
+      "required": [
+        "owner",
+        "repo",
+        "path",
+        "content",
+        "message",
+        "branch"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "github-mcp.search_repositories",
+    "description": "Search for GitHub repositories",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "GitHub search query, including optional qualifiers."
+        },
+        "page": {
+          "type": "number"
+        },
+        "perPage": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "github-mcp.create_repository",
+    "description": "Create a new GitHub repository in your account",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "private": {
+          "type": "boolean"
+        },
+        "autoInit": {
+          "type": "boolean",
+          "description": "Initialize the new repository with a README."
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "github-mcp.get_file_contents",
+    "description": "Get the contents of a file or directory from a GitHub repository",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "owner": {
+          "type": "string",
+          "description": "Account or organization that owns the repository."
+        },
+        "repo": {
+          "type": "string",
+          "description": "Repository name."
+        },
+        "path": {
+          "type": "string",
+          "description": "Repository-relative file or directory path."
+        },
+        "branch": {
+          "type": "string",
+          "description": "Branch name."
+        }
+      },
+      "required": [
+        "owner",
+        "repo",
+        "path"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "github-mcp.push_files",
+    "description": "Push multiple files to a GitHub repository in a single commit",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "owner": {
+          "type": "string",
+          "description": "Account or organization that owns the repository."
+        },
+        "repo": {
+          "type": "string",
+          "description": "Repository name."
+        },
+        "branch": {
+          "type": "string",
+          "description": "Branch name."
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "content": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "content"
+            ],
+            "additionalProperties": false
+          },
+          "description": "File paths and raw UTF-8 contents to commit."
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "owner",
+        "repo",
+        "branch",
+        "files",
+        "message"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "github-mcp.create_issue",
+    "description": "Create a new issue in a GitHub repository",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "owner": {
+          "type": "string",
+          "description": "Account or organization that owns the repository."
+        },
+        "repo": {
+          "type": "string",
+          "description": "Repository name."
+        },
+        "title": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string"
+        },
+        "assignees": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "milestone": {
+          "type": "number"
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "owner",
+        "repo",
+        "title"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "github-mcp.create_pull_request",
+    "description": "Create a new pull request in a GitHub repository",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "owner": {
+          "type": "string",
+          "description": "Account or organization that owns the repository."
+        },
+        "repo": {
+          "type": "string",
+          "description": "Repository name."
+        },
+        "title": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string"
+        },
+        "head": {
+          "type": "string"
+        },
+        "base": {
+          "type": "string"
+        },
+        "draft": {
+          "type": "boolean"
+        },
+        "maintainer_can_modify": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "owner",
+        "repo",
+        "title",
+        "head",
+        "base"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "github-mcp.fork_repository",
+    "description": "Fork a GitHub repository to your account or specified organization",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "owner": {
+          "type": "string",
+          "description": "Account or organization that owns the repository."
+        },
+        "repo": {
+          "type": "string",
+          "description": "Repository name."
+        },
+        "organization": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "owner",
+        "repo"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "github-mcp.create_branch",
+    "description": "Create a new branch in a GitHub repository",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "owner": {
+          "type": "string",
+          "description": "Account or organization that owns the repository."
+        },
+        "repo": {
+          "type": "string",
+          "description": "Repository name."
+        },
+        "branch": {
+          "type": "string",
+          "description": "Branch name."
+        },
+        "from_branch": {
+          "type": "string",
+          "description": "Source branch. Defaults to the repository default branch."
+        }
+      },
+      "required": [
+        "owner",
+        "repo",
+        "branch"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "github-mcp.list_commits",
+    "description": "Get list of commits of a branch in a GitHub repository",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "owner": {
+          "type": "string",
+          "description": "Account or organization that owns the repository."
+        },
+        "repo": {
+          "type": "string",
+          "description": "Repository name."
+        },
+        "sha": {
+          "type": "string",
+          "description": "Git object SHA."
+        },
+        "page": {
+          "type": "number"
+        },
+        "perPage": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "owner",
+        "repo"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "github-mcp.list_issues",
+    "description": "List issues in a GitHub repository with filtering options",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "owner": {
+          "type": "string",
+          "description": "Account or organization that owns the repository."
+        },
+        "repo": {
+          "type": "string",
+          "description": "Repository name."
+        },
+        "direction": {
+          "type": "string",
+          "enum": [
+            "asc",
+            "desc"
+          ]
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "page": {
+          "type": "number"
+        },
+        "per_page": {
+          "type": "number"
+        },
+        "since": {
+          "type": "string"
+        },
+        "sort": {
+          "type": "string",
+          "enum": [
+            "created",
+            "updated",
+            "comments"
+          ]
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "open",
+            "closed",
+            "all"
+          ]
+        }
+      },
+      "required": [
+        "owner",
+        "repo"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "github-mcp.update_issue",
+    "description": "Update an existing issue in a GitHub repository",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "owner": {
+          "type": "string",
+          "description": "Account or organization that owns the repository."
+        },
+        "repo": {
+          "type": "string",
+          "description": "Repository name."
+        },
+        "issue_number": {
+          "type": "number",
+          "description": "Issue number in the repository."
+        },
+        "title": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string"
+        },
+        "assignees": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "milestone": {
+          "type": "number"
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "open",
+            "closed"
+          ]
+        }
+      },
+      "required": [
+        "owner",
+        "repo",
+        "issue_number"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "github-mcp.add_issue_comment",
+    "description": "Add a comment to an existing issue",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "owner": {
+          "type": "string",
+          "description": "Account or organization that owns the repository."
+        },
+        "repo": {
+          "type": "string",
+          "description": "Repository name."
+        },
+        "issue_number": {
+          "type": "number",
+          "description": "Issue number in the repository."
+        },
+        "body": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "owner",
+        "repo",
+        "issue_number",
+        "body"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "github-mcp.search_code",
+    "description": "Search for code across GitHub repositories",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "q": {
+          "type": "string",
+          "description": "GitHub search query, including optional qualifiers."
+        },
+        "order": {
+          "type": "string",
+          "enum": [
+            "asc",
+            "desc"
+          ]
+        },
+        "page": {
+          "type": "number",
+          "minimum": 1
+        },
+        "per_page": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 100
+        }
+      },
+      "required": [
+        "q"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "github-mcp.search_issues",
+    "description": "Search for issues and pull requests across GitHub repositories",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "q": {
+          "type": "string",
+          "description": "GitHub search query, including optional qualifiers."
+        },
+        "order": {
+          "type": "string",
+          "enum": [
+            "asc",
+            "desc"
+          ]
+        },
+        "page": {
+          "type": "number",
+          "minimum": 1
+        },
+        "per_page": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "sort": {
+          "type": "string",
+          "enum": [
+            "comments",
+            "reactions",
+            "reactions-+1",
+            "reactions--1",
+            "reactions-smile",
+            "reactions-thinking_face",
+            "reactions-heart",
+            "reactions-tada",
+            "interactions",
+            "created",
+            "updated"
+          ]
+        }
+      },
+      "required": [
+        "q"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "github-mcp.search_users",
+    "description": "Search for users on GitHub",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "q": {
+          "type": "string",
+          "description": "GitHub search query, including optional qualifiers."
+        },
+        "order": {
+          "type": "string",
+          "enum": [
+            "asc",
+            "desc"
+          ]
+        },
+        "page": {
+          "type": "number",
+          "minimum": 1
+        },
+        "per_page": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "sort": {
+          "type": "string",
+          "enum": [
+            "followers",
+            "repositories",
+            "joined"
+          ]
+        }
+      },
+      "required": [
+        "q"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "github-mcp.get_issue",
+    "description": "Get details of a specific issue in a GitHub repository.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "owner": {
+          "type": "string",
+          "description": "Account or organization that owns the repository."
+        },
+        "repo": {
+          "type": "string",
+          "description": "Repository name."
+        },
+        "issue_number": {
+          "type": "number",
+          "description": "Issue number in the repository."
+        }
+      },
+      "required": [
+        "owner",
+        "repo",
+        "issue_number"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "github-mcp.get_pull_request",
+    "description": "Get details of a specific pull request",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "owner": {
+          "type": "string",
+          "description": "Account or organization that owns the repository."
+        },
+        "repo": {
+          "type": "string",
+          "description": "Repository name."
+        },
+        "pull_number": {
+          "type": "number",
+          "description": "Pull request number in the repository."
+        }
+      },
+      "required": [
+        "owner",
+        "repo",
+        "pull_number"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "github-mcp.list_pull_requests",
+    "description": "List and filter repository pull requests",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "owner": {
+          "type": "string",
+          "description": "Account or organization that owns the repository."
+        },
+        "repo": {
+          "type": "string",
+          "description": "Repository name."
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "open",
+            "closed",
+            "all"
+          ]
+        },
+        "head": {
+          "type": "string"
+        },
+        "base": {
+          "type": "string"
+        },
+        "sort": {
+          "type": "string",
+          "enum": [
+            "created",
+            "updated",
+            "popularity",
+            "long-running"
+          ]
+        },
+        "direction": {
+          "type": "string",
+          "enum": [
+            "asc",
+            "desc"
+          ]
+        },
+        "per_page": {
+          "type": "number"
+        },
+        "page": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "owner",
+        "repo"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "github-mcp.create_pull_request_review",
+    "description": "Create a review on a pull request",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "owner": {
+          "type": "string",
+          "description": "Account or organization that owns the repository."
+        },
+        "repo": {
+          "type": "string",
+          "description": "Repository name."
+        },
+        "pull_number": {
+          "type": "number",
+          "description": "Pull request number in the repository."
+        },
+        "commit_id": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string"
+        },
+        "event": {
+          "type": "string",
+          "enum": [
+            "APPROVE",
+            "REQUEST_CHANGES",
+            "COMMENT"
+          ]
+        },
+        "comments": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  },
+                  "position": {
+                    "type": "number"
+                  },
+                  "body": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path",
+                  "position",
+                  "body"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  },
+                  "line": {
+                    "type": "number"
+                  },
+                  "body": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path",
+                  "line",
+                  "body"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "description": "Optional review comments anchored to a file line or diff position."
+        }
+      },
+      "required": [
+        "owner",
+        "repo",
+        "pull_number",
+        "body",
+        "event"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "github-mcp.merge_pull_request",
+    "description": "Merge a pull request",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "owner": {
+          "type": "string",
+          "description": "Account or organization that owns the repository."
+        },
+        "repo": {
+          "type": "string",
+          "description": "Repository name."
+        },
+        "pull_number": {
+          "type": "number",
+          "description": "Pull request number in the repository."
+        },
+        "commit_title": {
+          "type": "string"
+        },
+        "commit_message": {
+          "type": "string"
+        },
+        "merge_method": {
+          "type": "string",
+          "enum": [
+            "merge",
+            "squash",
+            "rebase"
+          ],
+          "description": "GitHub merge strategy."
+        }
+      },
+      "required": [
+        "owner",
+        "repo",
+        "pull_number"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "github-mcp.get_pull_request_files",
+    "description": "Get the list of files changed in a pull request",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "owner": {
+          "type": "string",
+          "description": "Account or organization that owns the repository."
+        },
+        "repo": {
+          "type": "string",
+          "description": "Repository name."
+        },
+        "pull_number": {
+          "type": "number",
+          "description": "Pull request number in the repository."
+        }
+      },
+      "required": [
+        "owner",
+        "repo",
+        "pull_number"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "github-mcp.get_pull_request_status",
+    "description": "Get the combined status of all status checks for a pull request",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "owner": {
+          "type": "string",
+          "description": "Account or organization that owns the repository."
+        },
+        "repo": {
+          "type": "string",
+          "description": "Repository name."
+        },
+        "pull_number": {
+          "type": "number",
+          "description": "Pull request number in the repository."
+        }
+      },
+      "required": [
+        "owner",
+        "repo",
+        "pull_number"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "github-mcp.update_pull_request_branch",
+    "description": "Update a pull request branch with the latest changes from the base branch",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "owner": {
+          "type": "string",
+          "description": "Account or organization that owns the repository."
+        },
+        "repo": {
+          "type": "string",
+          "description": "Repository name."
+        },
+        "pull_number": {
+          "type": "number",
+          "description": "Pull request number in the repository."
+        },
+        "expected_head_sha": {
+          "type": "string",
+          "description": "Only update the pull request when its head matches this SHA."
+        }
+      },
+      "required": [
+        "owner",
+        "repo",
+        "pull_number"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "github-mcp.get_pull_request_comments",
+    "description": "Get the review comments on a pull request",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "owner": {
+          "type": "string",
+          "description": "Account or organization that owns the repository."
+        },
+        "repo": {
+          "type": "string",
+          "description": "Repository name."
+        },
+        "pull_number": {
+          "type": "number",
+          "description": "Pull request number in the repository."
+        }
+      },
+      "required": [
+        "owner",
+        "repo",
+        "pull_number"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "github-mcp.get_pull_request_reviews",
+    "description": "Get the reviews on a pull request",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "owner": {
+          "type": "string",
+          "description": "Account or organization that owns the repository."
+        },
+        "repo": {
+          "type": "string",
+          "description": "Repository name."
+        },
+        "pull_number": {
+          "type": "number",
+          "description": "Pull request number in the repository."
+        }
+      },
+      "required": [
+        "owner",
+        "repo",
+        "pull_number"
+      ],
+      "additionalProperties": false
+    }
+  }
+]

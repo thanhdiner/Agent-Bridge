@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     env, fs,
     io::{Read, Seek, SeekFrom},
-    os::windows::fs::OpenOptionsExt,
+    os::windows::{ffi::OsStringExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Mutex,
@@ -13,11 +13,19 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use windows::{
-    Win32::System::{
-        Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW},
-        SystemInformation::GetSystemDirectoryW,
+    Win32::{
+        Foundation::CloseHandle,
+        System::{
+            Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW},
+            RemoteDesktop::ProcessIdToSessionId,
+            SystemInformation::GetSystemDirectoryW,
+            Threading::{
+                OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+                QueryFullProcessImageNameW,
+            },
+        },
     },
-    core::PCWSTR,
+    core::{PCWSTR, PWSTR},
 };
 
 use crate::{
@@ -25,6 +33,9 @@ use crate::{
     files::{self, Workspaces},
     tools::{ToolError, ToolResult, parse, within},
 };
+
+#[path = "apps_packaged.rs"]
+mod packaged;
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
@@ -128,6 +139,42 @@ impl Apps {
                 .get_or_insert_with(|| "YouTube".into());
         }
         let (installed, cache_hit) = self.resolve(resolved_id, args.refresh);
+        if installed.is_none()
+            && !alias
+            && let Some(application) = packaged::resolve(resolved_id)
+        {
+            if command == "AppResolveCommand" {
+                return Ok(json!({"appId":app_id,"normalizedAppId":id,"resolved":true,
+                    "executablePath":null,"processName":null,"source":"start-menu-package",
+                    "applicationUserModelId":application.id,"displayName":application.name,
+                    "cacheHit":false,"refreshed":args.refresh,"elapsedMs":start.elapsed().as_millis(),
+                    "lastWriteTimeUtc":null}));
+            }
+            let launch_start = Instant::now();
+            let (launch, focused) = launch_packaged(&application, &args)?;
+            return Ok(
+                json!({"appId":app_id,"normalizedAppId":id,"resolvedAppId":resolved_id,
+                "aliasApplied":false,"action":if focused {"focused-existing"} else {"launched"},
+                "focusedExisting":focused,"executablePath":null,"source":"start-menu-package",
+                "applicationUserModelId":application.id,"cacheHit":false,"refreshed":args.refresh,
+                "resolveElapsedMs":launch_start.duration_since(start).as_millis(),
+                "launchElapsedMs":launch_start.elapsed().as_millis(),"totalElapsedMs":start.elapsed().as_millis(),
+                "launch":launch}),
+            );
+        }
+        if installed.is_none()
+            && !alias
+            && !resolved_id.contains('!')
+            && let Some(running) = running_app(resolved_id)?
+        {
+            if command == "AppResolveCommand" {
+                return Ok(json!({"appId":app_id,"normalizedAppId":id,"resolved":true,
+                    "executablePath":running.path,"processName":running.name,"source":running.source,
+                    "canLaunch":false,"cacheHit":false,"refreshed":args.refresh,
+                    "elapsedMs":start.elapsed().as_millis(),"lastWriteTimeUtc":running.modified.map(iso_time)}));
+            }
+            return focus_running_app(app_id, &id, &running, &args, start);
+        }
         let resolution_elapsed = start.elapsed().as_millis();
         if command == "AppResolveCommand" {
             return Ok(
@@ -146,7 +193,14 @@ impl Apps {
             )
         })?;
         let existing = if args.arguments.is_empty() && args.focus_if_running.unwrap_or(true) {
-            find_window(&installed.name, None, args.window_title_contains.as_deref())?
+            matching_windows_where(args.window_title_contains.as_deref(), |item| {
+                item["processId"]
+                    .as_u64()
+                    .and_then(|id| process_image(id as u32))
+                    .is_some_and(|path| same_path(&path, &installed.path))
+            })?
+            .into_iter()
+            .next()
         } else {
             None
         };
@@ -272,6 +326,189 @@ impl Apps {
         }
         None
     }
+}
+
+fn process_image(pid: u32) -> Option<PathBuf> {
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut buffer = vec![0u16; 32_768];
+    let mut length = buffer.len() as u32;
+    let result = unsafe {
+        QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut length,
+        )
+    };
+    let _ = unsafe { CloseHandle(process) };
+    result.ok()?;
+    Some(PathBuf::from(std::ffi::OsString::from_wide(
+        &buffer[..length as usize],
+    )))
+}
+
+fn session(pid: u32) -> Option<u32> {
+    let mut id = 0;
+    unsafe { ProcessIdToSessionId(pid, &mut id) }.ok()?;
+    Some(id)
+}
+
+fn running_app(name: &str) -> ToolResult<Option<Installed>> {
+    let Some(current) = session(std::process::id()).filter(|session| *session != 0) else {
+        return Ok(None);
+    };
+    let mut found: Option<Installed> = None;
+    for (pid, image) in desktop::processes()? {
+        if !normalize(&image).is_ok_and(|image| image == name) || session(pid) != Some(current) {
+            continue;
+        }
+        let Some(path) = process_image(pid) else {
+            continue;
+        };
+        let Some(app) = inspect(path, "running-application") else {
+            continue;
+        };
+        if !normalize(&app.name).is_ok_and(|image| image == name) {
+            continue;
+        }
+        if found
+            .as_ref()
+            .is_some_and(|previous| !same_path(&previous.path, &app.path))
+        {
+            return Err(ToolError::new(
+                "APP_AMBIGUOUS",
+                "The running application name matches multiple executable paths",
+            ));
+        }
+        found = Some(app);
+    }
+    Ok(found)
+}
+
+fn focus_running_app(
+    app_id: &str,
+    id: &str,
+    app: &Installed,
+    args: &Args,
+    start: Instant,
+) -> ToolResult {
+    if !args.focus_if_running.unwrap_or(true)
+        || !args.arguments.is_empty()
+        || args.working_directory.is_some()
+    {
+        return Err(ToolError::new(
+            "APP_EXECUTABLE_NOT_ALLOWED",
+            "A process match authorizes focusing an existing window only",
+        ));
+    }
+    let matches_path = |pid| process_image(pid).is_some_and(|path| same_path(&path, &app.path));
+    let mut window = matching_windows_where(args.window_title_contains.as_deref(), |item| {
+        item["processId"].as_u64().is_some_and(|pid| matches_path(pid as u32))
+    })?.into_iter().next().ok_or_else(|| {
+        ToolError::new("APP_WINDOW_NOT_FOUND", "The application is running without a visible window; open its tray panel or configure an authorized launcher")
+    })?;
+    let window_handle = desktop::handle(window["windowHandle"].as_str().unwrap_or_default())?;
+    let pid = desktop::pid(window_handle);
+    if window["processId"] != pid || !matches_path(pid) {
+        return Err(ToolError::new(
+            "WINDOW_GUARD_MISMATCH",
+            "Application window changed",
+        ));
+    }
+    let resolved = start.elapsed();
+    desktop::focus(window_handle)?;
+    window["isForeground"] = json!(true);
+    let launch = json!({"executablePath":app.path,"processName":app.name,"processId":pid,
+        "started":false,"startedAt":null,"hasExited":null,"exitCode":null,"waitForWindow":false,
+        "windowFound":true,"windowWaitTimedOut":false,"windowWaitErrorCode":null,
+        "windowWaitErrorMessage":null,"waitedMs":0,"pollCount":0,"window":window});
+    let total = start.elapsed();
+    Ok(
+        json!({"appId":app_id,"normalizedAppId":id,"resolvedAppId":id,"aliasApplied":false,
+        "action":"focused-existing","focusedExisting":true,"executablePath":app.path,"source":app.source,
+        "cacheHit":false,"refreshed":args.refresh,"resolveElapsedMs":resolved.as_millis(),
+        "launchElapsedMs":total.saturating_sub(resolved).as_millis(),"totalElapsedMs":total.as_millis(),"launch":launch}),
+    )
+}
+
+fn launch_packaged(app: &packaged::Application, args: &Args) -> ToolResult<(Value, bool)> {
+    if !args.arguments.is_empty() || args.working_directory.is_some() {
+        return Err(ToolError::invalid(
+            "Start Menu package activation does not accept arguments or a working directory",
+        ));
+    }
+    let timeout = within(args.timeout_ms.unwrap_or(15_000), 1, 300_000, "timeoutMs")? as u64;
+    let interval = within(
+        args.poll_interval_ms.unwrap_or(100),
+        25,
+        5_000,
+        "pollIntervalMs",
+    )? as u64;
+    let wait = args.wait_for_window.unwrap_or(true);
+    let title = args.window_title_contains.as_deref();
+    let find = || {
+        Ok::<_, ToolError>(
+            matching_windows_where(title, |entry| {
+                entry["processId"]
+                    .as_u64()
+                    .is_some_and(|pid| packaged::process_matches(pid as u32, &app.id))
+            })?
+            .into_iter()
+            .next(),
+        )
+    };
+    desktop::shell::require_input_desktop(&[])?;
+    let existing = if args.focus_if_running.unwrap_or(true) {
+        find()?
+    } else {
+        None
+    };
+    let started = SystemTime::now();
+    let start = Instant::now();
+    let mut polls = 0;
+    let (process, window, focused) = if let Some(mut entry) = existing {
+        let hwnd = desktop::handle(entry["windowHandle"].as_str().unwrap_or_default())?;
+        let pid = desktop::pid(hwnd);
+        desktop::shell::require_input_desktop(&[hwnd])?;
+        if entry["processId"] != pid || !packaged::process_matches(pid, &app.id) {
+            return Err(ToolError::new(
+                "WINDOW_GUARD_MISMATCH",
+                "Application window changed",
+            ));
+        }
+        desktop::focus(hwnd)?;
+        entry["isForeground"] = json!(true);
+        (pid, Some(entry), true)
+    } else {
+        let pid = packaged::activate(app)?;
+        let deadline = start + Duration::from_millis(timeout);
+        let window = if wait {
+            loop {
+                polls += 1;
+                let entry = find()?;
+                if entry.is_some() || Instant::now() >= deadline {
+                    break entry;
+                }
+                std::thread::sleep(
+                    Duration::from_millis(interval)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+        } else {
+            None
+        };
+        (pid, window, false)
+    };
+    let timed_out = wait && window.is_none();
+    Ok((
+        json!({"executablePath":null,"processName":window.as_ref().and_then(|w| w["processName"].as_str()),
+        "processId":process,"started":!focused,"startedAt":iso_time(started),"hasExited":null,"exitCode":null,
+        "waitForWindow":wait,"windowFound":window.is_some(),"windowWaitTimedOut":timed_out,
+        "windowWaitErrorCode":timed_out.then_some("WINDOW_WAIT_TIMEOUT"),
+        "windowWaitErrorMessage":timed_out.then_some("No matching application window appeared before the timeout"),
+        "waitedMs":start.elapsed().as_millis(),"pollCount":polls,"window":window}),
+        focused,
+    ))
 }
 
 fn launch(
@@ -422,11 +659,19 @@ fn launch(
     )
 }
 
-fn find_window(name: &str, pid: Option<u32>, title: Option<&str>) -> ToolResult<Option<Value>> {
-    Ok(matching_windows(name, pid, title)?.into_iter().next())
+fn matching_windows(name: &str, pid: Option<u32>, title: Option<&str>) -> ToolResult<Vec<Value>> {
+    matching_windows_where(title, |item| {
+        pid.is_some_and(|pid| item["processId"] == pid)
+            || item["processName"]
+                .as_str()
+                .is_some_and(|value| value.eq_ignore_ascii_case(name))
+    })
 }
 
-fn matching_windows(name: &str, pid: Option<u32>, title: Option<&str>) -> ToolResult<Vec<Value>> {
+fn matching_windows_where(
+    title: Option<&str>,
+    matches: impl Fn(&Value) -> bool,
+) -> ToolResult<Vec<Value>> {
     let listed = desktop::window_list(WindowList {
         include_invisible: false,
         include_untitled: false,
@@ -438,17 +683,13 @@ fn matching_windows(name: &str, pid: Option<u32>, title: Option<&str>) -> ToolRe
         .unwrap()
         .iter()
         .filter(|item| {
-            (pid.is_some_and(|pid| item["processId"] == pid)
-                || item["processName"]
+            title.as_ref().is_none_or(|title| {
+                item["title"]
                     .as_str()
-                    .is_some_and(|value| value.eq_ignore_ascii_case(name)))
-                && title.as_ref().is_none_or(|title| {
-                    item["title"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_lowercase()
-                        .contains(title)
-                })
+                    .unwrap_or_default()
+                    .to_lowercase()
+                    .contains(title)
+            }) && matches(item)
         })
         .cloned()
         .collect())

@@ -419,7 +419,9 @@ fn node_plan(root: &Path, package: &Value, script: &str) -> ToolResult<Plan> {
             args: owned(&["run", script]),
         });
     }
-    let node = executable(Path::new("node.exe")).ok_or_else(|| unavailable("Node.js"))?;
+    let node = executable(Path::new("node.exe"))
+        .or_else(|| crate::external::installed_dependency("node"))
+        .ok_or_else(|| unavailable("Node.js"))?;
     let node_dir = node.parent().unwrap();
     let paths: &[&str] = match manager {
         "npm" => &["npm/bin/npm-cli.js"],

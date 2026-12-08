@@ -518,6 +518,7 @@ fn powershell_path(workspace: &Path) -> ToolResult<PathBuf> {
         .and_then(|base| executable(&base.join("PowerShell/7/pwsh.exe")));
     let path = installed
         .or_else(|| executable(Path::new("pwsh.exe")))
+        .or_else(|| crate::external::installed_dependency("powershell"))
         .ok_or_else(|| {
             ToolError::new(
                 "POWERSHELL_NOT_AVAILABLE",

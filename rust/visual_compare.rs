@@ -97,10 +97,50 @@ pub async fn execute(host: &Host, workspaces: &Workspaces, input: Value) -> Tool
     } else {
         None
     };
+    let page_id = if let Some(id) = args.page_id {
+        json!(id)
+    } else {
+        let listed = raw_call(host, "list_pages", json!({})).await?;
+        listed
+            .structured_content
+            .as_ref()
+            .and_then(|content| {
+                content["pages"]
+                    .as_array()?
+                    .iter()
+                    .find(|page| page["selected"] == true)
+                    .map(|page| page["id"].clone())
+            })
+            .filter(Value::is_number)
+            .or_else(|| {
+                listed
+                    .content
+                    .iter()
+                    .filter_map(|block| block.as_text())
+                    .flat_map(|block| block.text.lines())
+                    .find_map(|line| {
+                        if !line.trim_end().ends_with("[selected]") {
+                            return None;
+                        }
+                        line.split_once(':')?
+                            .0
+                            .trim()
+                            .parse::<u64>()
+                            .ok()
+                            .map(|id| json!(id))
+                    })
+            })
+            .ok_or_else(|| {
+                ToolError::new(
+                    "CHROME_CAPTURE_FAILED",
+                    "Select a Chrome page before starting a visual comparison",
+                )
+            })?
+    };
     let image = raw_call(
         host,
         "take_screenshot",
-        json!({"format":"png","fullPage":args.full_page.unwrap_or(false)}),
+        json!({"pageId":page_id,"format":"png","fullPage":args.full_page.unwrap_or(false)}),
     )
     .await?;
     if image.is_error.unwrap_or(false) {

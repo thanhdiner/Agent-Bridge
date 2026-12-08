@@ -1,7 +1,12 @@
 use std::{
+    collections::HashMap,
     env,
     io::Read,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -23,6 +28,7 @@ use crate::tools::{ToolError, ToolResult, parse, within};
 const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 const CONNECTION_CLOSED: &str = "CHROME_CONNECTION_CLOSED";
+static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
 const INSPECTABLE: &[&str] = &[
     "page",
     "iframe",
@@ -36,12 +42,22 @@ const INSPECTABLE: &[&str] = &[
 ];
 
 #[derive(Default)]
-pub struct Browser(Mutex<Option<Connection>>);
+pub struct Browser(Arc<Mutex<Option<Connection>>>);
 
-struct Connection {
+pub(crate) struct Connection {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
     id: u64,
     endpoint: String,
+    generation: u64,
+    reusable: bool,
+    listeners: HashMap<String, EventListener>,
+    pumping: bool,
+}
+
+#[derive(Clone)]
+struct EventListener {
+    observe: Arc<dyn Fn(&Value) + Send + Sync>,
+    descendants: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -68,6 +84,27 @@ impl Browser {
         args: Args,
         resolve_endpoint: impl Fn() -> ToolResult<String>,
     ) -> ToolResult {
+        self.with_targets(resolve_endpoint, async |connection, targets| {
+            connection.execute(command, args, &targets).await
+        })
+        .await
+    }
+
+    pub(crate) async fn with_targets<T>(
+        &self,
+        resolve_endpoint: impl Fn() -> ToolResult<String>,
+        operation: impl AsyncFnOnce(&mut Connection, Vec<Value>) -> ToolResult<T>,
+    ) -> ToolResult<T> {
+        self.with_targets_for(resolve_endpoint, COMMAND_TIMEOUT, operation)
+            .await
+    }
+
+    pub(crate) async fn with_targets_for<T>(
+        &self,
+        resolve_endpoint: impl Fn() -> ToolResult<String>,
+        budget: Duration,
+        operation: impl AsyncFnOnce(&mut Connection, Vec<Value>) -> ToolResult<T>,
+    ) -> ToolResult<T> {
         let mut slot = self.0.lock().await;
         let endpoint = resolve_endpoint()?;
         let cached = slot
@@ -78,29 +115,32 @@ impl Browser {
             Some(connection) => connection,
             None => Connection::connect(&endpoint).await?,
         };
-        let mut deadline = Instant::now() + COMMAND_TIMEOUT;
+        let mut deadline = Instant::now() + budget;
         let mut targets = timeout_at(deadline, connection.get_targets()).await;
         // Reconnect only if the stale socket closed before we attached to a target.
         if reused && matches!(&targets, Ok(Err(error)) if error.code() == CONNECTION_CLOSED) {
             drop(connection);
             connection = Connection::connect(&resolve_endpoint()?).await?;
-            deadline = Instant::now() + COMMAND_TIMEOUT;
+            deadline = Instant::now() + budget;
             targets = timeout_at(deadline, connection.get_targets()).await;
         }
         let result = match targets {
-            Ok(Ok(targets)) => {
-                timeout_at(deadline, connection.execute(command, args, &targets)).await
-            }
+            Ok(Ok(targets)) => timeout_at(deadline, operation(&mut connection, targets)).await,
             Ok(Err(error)) => Ok(Err(error)),
             Err(error) => Err(error),
         };
         match result {
             Ok(result) => {
-                if !result
-                    .as_ref()
-                    .err()
-                    .is_some_and(|error| error.code() == CONNECTION_CLOSED)
+                if connection.reusable
+                    && !result
+                        .as_ref()
+                        .err()
+                        .is_some_and(|error| error.code() == CONNECTION_CLOSED)
                 {
+                    if !connection.pumping && !connection.listeners.is_empty() {
+                        connection.pumping = true;
+                        self.pump_events(connection.generation);
+                    }
                     *slot = Some(connection);
                 }
                 result
@@ -111,9 +151,53 @@ impl Browser {
             )),
         }
     }
+    // A new child can pause for diagnostic initialization between tool calls.
+    // Read idle events without racing an in-flight command for its response.
+    fn pump_events(&self, generation: u64) {
+        let browser = Arc::downgrade(&self.0);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let Some(browser) = browser.upgrade() else {
+                    break;
+                };
+                let Ok(mut slot) = browser.try_lock() else {
+                    continue;
+                };
+                let Some(connection) = slot.as_mut().filter(|c| c.generation == generation) else {
+                    break;
+                };
+                if connection.listeners.is_empty() {
+                    connection.pumping = false;
+                    break;
+                }
+                match timeout(Duration::from_millis(5), connection.read_message()).await {
+                    Ok(Ok(message)) => {
+                        if connection.observe_message(&message).await.is_err() {
+                            *slot = None;
+                            break;
+                        }
+                    }
+                    Ok(Err(_)) => {
+                        *slot = None;
+                        break;
+                    }
+                    Err(_) => {}
+                }
+            }
+        });
+    }
 }
 
 impl Connection {
+    pub(crate) fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     async fn connect(endpoint: &str) -> ToolResult<Self> {
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_MESSAGE))
@@ -135,10 +219,34 @@ impl Connection {
             socket,
             id: 0,
             endpoint: endpoint.to_owned(),
+            generation: NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed),
+            reusable: true,
+            listeners: HashMap::new(),
+            pumping: false,
         })
     }
 
-    async fn send(&mut self, method: &str, params: Value, session: Option<&str>) -> ToolResult {
+    pub(crate) async fn send(
+        &mut self,
+        method: &str,
+        params: Value,
+        session: Option<&str>,
+    ) -> ToolResult {
+        let id = self.request(method, params, session).await?;
+        loop {
+            let message = self.receive().await?;
+            if message["id"] == id {
+                return Self::response(message);
+            }
+        }
+    }
+
+    pub(crate) async fn request(
+        &mut self,
+        method: &str,
+        params: Value,
+        session: Option<&str>,
+    ) -> ToolResult<u64> {
         self.id = self.id.wrapping_add(1);
         let id = self.id;
         let mut request = json!({"id":id,"method":method,"params":params});
@@ -149,6 +257,16 @@ impl Connection {
             .send(Message::Text(request.to_string().into()))
             .await
             .map_err(|_| closed())?;
+        Ok(id)
+    }
+
+    pub(crate) async fn receive(&mut self) -> ToolResult<Value> {
+        let message = self.read_message().await?;
+        self.observe_message(&message).await?;
+        Ok(message)
+    }
+
+    async fn read_message(&mut self) -> ToolResult<Value> {
         while let Some(incoming) = self.socket.next().await {
             let incoming = incoming.map_err(|_| closed())?;
             let Message::Text(text) = incoming else {
@@ -157,20 +275,124 @@ impl Connection {
                 }
                 continue;
             };
-            let mut response: Value = serde_json::from_str(&text)
-                .map_err(|_| chrome_error("Chrome returned invalid JSON"))?;
-            if response["id"] != id {
-                continue;
-            }
-            if let Some(message) = response["error"]["message"].as_str() {
-                return Err(chrome_error(&message.chars().take(500).collect::<String>()));
-            }
-            return Ok(response["result"].take());
+            return serde_json::from_str(&text)
+                .map_err(|_| chrome_error("Chrome returned invalid JSON"));
         }
         Err(closed())
     }
 
-    async fn get_targets(&mut self) -> ToolResult<Vec<Value>> {
+    async fn observe_message(&mut self, message: &Value) -> ToolResult<()> {
+        if let Some(session) = message["sessionId"].as_str()
+            && let Some(listener) = self.listeners.get(session)
+        {
+            (listener.observe)(message);
+            if listener.descendants
+                && message["method"] == "Target.attachedToTarget"
+                && let Some(child) = message["params"]["sessionId"].as_str()
+                && let Some(kind @ ("iframe" | "worker")) =
+                    message["params"]["targetInfo"]["type"].as_str()
+            {
+                self.listeners.insert(child.to_owned(), listener.clone());
+                // Queue child initialization without consuming replies to the
+                // command whose receive loop delivered this event.
+                self.request(
+                    "Network.enable",
+                    json!({"maxPostDataSize":65536}),
+                    Some(child),
+                )
+                .await?;
+                self.request("Runtime.enable", json!({}), Some(child))
+                    .await?;
+                if kind == "iframe" {
+                    self.request("Log.enable", json!({}), Some(child)).await?;
+                }
+                self.request(
+                    "Target.setAutoAttach",
+                    diagnostic_auto_attach(),
+                    Some(child),
+                )
+                .await?;
+                if message["params"]["waitingForDebugger"] == true {
+                    self.request("Runtime.runIfWaitingForDebugger", json!({}), Some(child))
+                        .await?;
+                }
+            }
+        }
+        if message["method"] == "Target.detachedFromTarget"
+            && let Some(session) = message["params"]["sessionId"].as_str()
+        {
+            self.listeners.remove(session);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn listen_for_diagnostics(
+        &mut self,
+        session: &str,
+        observe: impl Fn(&Value) + Send + Sync + 'static,
+    ) -> ToolResult<()> {
+        self.listeners.insert(
+            session.to_owned(),
+            EventListener {
+                observe: Arc::new(observe),
+                descendants: true,
+            },
+        );
+        self.send(
+            "Target.setAutoAttach",
+            diagnostic_auto_attach(),
+            Some(session),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) fn is_listening(&self, session: &str) -> bool {
+        self.listeners.contains_key(session)
+    }
+
+    pub(crate) fn response(mut response: Value) -> ToolResult {
+        if let Some(message) = response["error"]["message"].as_str() {
+            return Err(chrome_error(&message.chars().take(500).collect::<String>()));
+        }
+        Ok(response["result"].take())
+    }
+
+    pub(crate) async fn attach(&mut self, target_id: &str) -> ToolResult<String> {
+        let result = self
+            .send(
+                "Target.attachToTarget",
+                json!({"targetId":target_id,"flatten":true}),
+                None,
+            )
+            .await?;
+        result["sessionId"]
+            .as_str()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| chrome_error("Chrome did not attach to the selected target"))
+    }
+
+    pub(crate) async fn detach(&mut self, session: &str) -> ToolResult<()> {
+        self.listeners.remove(session);
+        let result = timeout(
+            Duration::from_secs(3),
+            self.send(
+                "Target.detachFromTarget",
+                json!({"sessionId":session}),
+                None,
+            ),
+        )
+        .await;
+        match result {
+            Ok(result) => result.map(drop),
+            Err(_) => {
+                self.reusable = false;
+                Err(closed())
+            }
+        }
+    }
+
+    pub(crate) async fn get_targets(&mut self) -> ToolResult<Vec<Value>> {
         let mut response = self.send("Target.getTargets", json!({}), None).await?;
         match response["targetInfos"].take() {
             Value::Array(targets) => Ok(targets),
@@ -232,26 +454,9 @@ impl Connection {
                 "function must contain 1 to 100000 bytes",
             ));
         }
-        let attachment = self
-            .send(
-                "Target.attachToTarget",
-                json!({"targetId":target_id,"flatten":true}),
-                None,
-            )
-            .await?;
-        let session = attachment["sessionId"]
-            .as_str()
-            .ok_or_else(|| chrome_error("Chrome did not attach to the selected target"))?;
-        let result = self.attached(command, &args, target, session).await;
-        let _ = timeout(
-            Duration::from_secs(3),
-            self.send(
-                "Target.detachFromTarget",
-                json!({"sessionId":session}),
-                None,
-            ),
-        )
-        .await;
+        let session = self.attach(target_id).await?;
+        let result = self.attached(command, &args, target, &session).await;
+        let _ = self.detach(&session).await;
         result
     }
 
@@ -336,6 +541,13 @@ impl Connection {
     }
 }
 
+fn diagnostic_auto_attach() -> Value {
+    json!({
+        "autoAttach":true, "waitForDebuggerOnStart":true, "flatten":true,
+        "filter":[{"type":"iframe"},{"type":"worker"},{"exclude":true}],
+    })
+}
+
 fn frame_list(tree: &Value, frames: &mut Vec<Value>) {
     let mut stack = vec![tree];
     while let Some(node) = stack.pop() {
@@ -353,7 +565,7 @@ fn frame_list(tree: &Value, frames: &mut Vec<Value>) {
     }
 }
 
-fn profile_endpoint() -> ToolResult<String> {
+pub(crate) fn profile_endpoint() -> ToolResult<String> {
     let root = env::var_os("AGENTBRIDGE_CHROME_USER_DATA_DIR")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -362,6 +574,10 @@ fn profile_endpoint() -> ToolResult<String> {
                 .map(|value| Path::new(&value).join("Google/Chrome/User Data"))
         })
         .ok_or_else(|| chrome_error("Chrome profile directory is unavailable"))?;
+    endpoint_for_profile(&root)
+}
+
+pub(crate) fn endpoint_for_profile(root: &Path) -> ToolResult<String> {
     let file = std::fs::File::open(root.join("DevToolsActivePort"))
         .map_err(|_| chrome_error("Enable local remote debugging in Chrome first"))?;
     let mut content = String::new();

@@ -1,11 +1,18 @@
 [CmdletBinding()]
-param([string]$ToolPath)
+param(
+    [string]$ToolPath,
+    [string]$OutputDirectory
+)
 
 $ErrorActionPreference = 'Stop'
 $repository = Split-Path -Parent $PSScriptRoot
 $target = 'x86_64-pc-windows-msvc'
 $targetDirectory = Join-Path $repository 'target'
-$output = Join-Path $repository 'artifacts\inno-rust'
+$output = if ($OutputDirectory) {
+    $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
+} else {
+    Join-Path $repository 'artifacts\inno-rust'
+}
 $definition = Join-Path $PSScriptRoot 'inno\AgentBridge-Rust.iss'
 
 if (!$ToolPath) {

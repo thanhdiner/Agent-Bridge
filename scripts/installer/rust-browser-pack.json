@@ -1,0 +1,9 @@
+{
+  "name": "agentbridge-rust-browser-pack",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "@playwright/mcp": "0.0.86",
+    "chrome-devtools-mcp": "1.14.0"
+  }
+}

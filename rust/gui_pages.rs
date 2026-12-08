@@ -148,6 +148,8 @@ pub struct Pages {
     android: Vec<Vec<String>>,
     android_fields: [String; 4],
     rust_worker: ManagedProcess,
+    rust_worker_manually_managed: bool,
+    setup_pack_revision: Option<String>,
     android_worker: ManagedProcess,
     pending: Option<(Page, mpsc::Receiver<Result<Completed>>)>,
     notice: String,
@@ -230,8 +232,10 @@ impl Pages {
                     .connection_port
                     .map_or(String::new(), |p| p.to_string()),
             ],
-            rust_worker: ManagedProcess::empty(),
-            android_worker: ManagedProcess::empty(),
+            rust_worker: ManagedProcess::gateway_agent(),
+            rust_worker_manually_managed: false,
+            setup_pack_revision: None,
+            android_worker: ManagedProcess::legacy_agent(),
             pending: None,
             notice: String::new(),
         })
@@ -257,6 +261,9 @@ impl Pages {
     }
 
     pub fn start_paired_worker(&mut self, endpoint: &str, desktop: bool) {
+        if self.rust_worker_manually_managed {
+            return;
+        }
         let paired = crate::shared_profile::Profile::load()
             .ok()
             .flatten()
@@ -271,6 +278,21 @@ impl Pages {
                 self.notice = error.to_string();
             }
         }
+    }
+
+    pub fn refresh_setup_worker(&mut self, endpoint: &str) {
+        if self.rust_worker_manually_managed {
+            return;
+        }
+        let revision = crate::setup_pack::revision();
+        if revision != self.setup_pack_revision {
+            if let Err(error) = self.rust_worker.stop() {
+                self.notice = error.to_string();
+                return;
+            }
+            self.setup_pack_revision = revision;
+        }
+        self.start_paired_worker(endpoint, false);
     }
 
     pub fn save_mcp_profile(
@@ -654,6 +676,9 @@ impl Pages {
     }
 
     fn runtime_action(&mut self, index: usize, endpoint: &str) -> Result<()> {
+        if matches!(index, 1..=3) {
+            self.rust_worker_manually_managed = true;
+        }
         match index {
             1 | 3 => {
                 if index == 3 {
@@ -1055,7 +1080,7 @@ fn open_legacy() -> Result<()> {
     shell_open(&backend::legacy_binary("desktop")?.to_string_lossy())
 }
 
-fn shell_open(target: &str) -> Result<()> {
+pub(crate) fn shell_open(target: &str) -> Result<()> {
     let target = utf16(target);
     let result = unsafe {
         ShellExecuteW(
@@ -1072,6 +1097,14 @@ fn shell_open(target: &str) -> Result<()> {
 }
 
 fn pick_folder(window: HWND) -> Result<Option<PathBuf>> {
+    pick_path(window, true)
+}
+
+pub(crate) fn pick_executable(window: HWND) -> Result<Option<PathBuf>> {
+    pick_path(window, false)
+}
+
+fn pick_path(window: HWND, folder: bool) -> Result<Option<PathBuf>> {
     struct Apartment;
     impl Drop for Apartment {
         fn drop(&mut self) {
@@ -1083,10 +1116,17 @@ fn pick_folder(window: HWND) -> Result<Option<PathBuf>> {
         let _apartment = Apartment;
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-        dialog.SetOptions(
-            dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST,
-        )?;
-        dialog.SetTitle(w!("Chọn thư mục workspace"))?;
+        let mode = if folder {
+            FOS_PICKFOLDERS
+        } else {
+            windows::Win32::UI::Shell::FOS_FILEMUSTEXIST
+        };
+        dialog.SetOptions(dialog.GetOptions()? | mode | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)?;
+        dialog.SetTitle(if folder {
+            w!("Chọn thư mục workspace")
+        } else {
+            w!("Chọn ngrok.exe")
+        })?;
         if let Err(error) = dialog.Show(Some(window)) {
             if error.code().0 as u32 == 0x8007_04c7 {
                 return Ok(None);

@@ -4,6 +4,8 @@ use std::{ffi::c_void, mem::size_of, time::Duration};
 mod input;
 #[path = "desktop_process.rs"]
 mod process;
+#[path = "desktop_shell.rs"]
+pub(crate) mod shell;
 #[path = "desktop_wait.rs"]
 mod wait;
 
@@ -236,22 +238,78 @@ pub fn require_foreground(window: HWND) -> ToolResult<()> {
 }
 
 pub fn focus(window: HWND) -> ToolResult<()> {
-    unsafe {
-        if IsIconic(window).as_bool() {
-            let _ = ShowWindowAsync(window, SW_RESTORE);
-        }
-        let _ = SetForegroundWindow(window);
+    let failure = || {
+        ToolError::new(
+            "WINDOW_FOCUS_FAILED",
+            "Windows did not grant foreground access",
+        )
+    };
+    let identity = window_identity(window)?;
+    shell::require_input_desktop(&[window])?;
+    if unsafe { GetAncestor(window, GA_ROOT) } != window
+        || !unsafe { IsWindowVisible(window).as_bool() && IsWindowEnabled(window).as_bool() }
+        || cloaked(window)
+    {
+        return Err(failure());
     }
-    for _ in 0..10 {
-        if require_foreground(window).is_ok() {
+    let previous = unsafe { GetForegroundWindow() };
+    if unsafe { IsIconic(window).as_bool() } {
+        let _ = unsafe { ShowWindowAsync(window, SW_RESTORE) };
+        if !wait_until(Duration::from_millis(800), || {
+            window_identity(window).ok() == Some(identity) && !unsafe { IsIconic(window).as_bool() }
+        }) {
+            return Err(failure());
+        }
+    }
+    let unchanged = || window_identity(window).ok() == Some(identity);
+    let foreground = || unchanged() && require_foreground(window).is_ok();
+    if foreground() {
+        return Ok(());
+    }
+    let current = unsafe { GetForegroundWindow() };
+    if !unchanged() || current != previous {
+        return Err(failure());
+    }
+    let _ = unsafe { SetForegroundWindow(window) };
+    if wait_until(Duration::from_millis(300), foreground) {
+        return Ok(());
+    }
+    // Try the target's UI Automation provider once. Do not steal a foreground
+    // change that happened while waiting or synthesize a key to unlock focus.
+    shell::require_input_desktop(&[window])?;
+    if unchanged() && unsafe { GetForegroundWindow() } == current {
+        let _ = uia::request_window_focus(window);
+        if wait_until(Duration::from_millis(400), foreground) {
             return Ok(());
         }
-        std::thread::sleep(Duration::from_millis(25));
     }
-    Err(ToolError::new(
-        "WINDOW_FOCUS_FAILED",
-        "Windows did not grant foreground access",
-    ))
+    Err(failure())
+}
+
+fn window_identity(window: HWND) -> ToolResult<(u32, u32)> {
+    let mut process = 0;
+    let thread = unsafe { GetWindowThreadProcessId(window, Some(&mut process)) };
+    if thread == 0 || process == 0 {
+        return Err(ToolError::new(
+            "WINDOW_NOT_FOUND",
+            "Window no longer exists",
+        ));
+    }
+    Ok((thread, process))
+}
+
+fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    let start = std::time::Instant::now();
+    loop {
+        if condition() {
+            return true;
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= timeout {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(25).min(timeout - elapsed));
+    }
 }
 
 fn windows() -> ToolResult<Vec<HWND>> {
@@ -270,7 +328,7 @@ fn windows() -> ToolResult<Vec<HWND>> {
     Ok(windows)
 }
 
-fn processes() -> ToolResult<std::collections::HashMap<u32, String>> {
+pub(crate) fn processes() -> ToolResult<std::collections::HashMap<u32, String>> {
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
         .map_err(|error| os("INTERNAL_ERROR", error))?;
     let mut data = PROCESSENTRY32W {
@@ -300,14 +358,32 @@ pub(crate) fn window_list(args: WindowList) -> ToolResult {
     let processes = processes()?;
     let mut entries = Vec::new();
     let mut truncated = false;
-    for (z, window) in windows()?.into_iter().enumerate() {
+    let mut listed = windows()?;
+    // Modern Shell hosts can be omitted by EnumWindows even when visible.
+    // Their thread windows are filtered by the same class and image checks.
+    let mut seen: std::collections::HashSet<_> =
+        listed.iter().map(|window| window.0 as usize).collect();
+    for window in std::iter::once(foreground).chain(shell::host_windows(&processes)) {
+        if !window.is_invalid()
+            && seen.insert(window.0 as usize)
+            && shell::surface(&shell::class(window), pid(window)).is_some()
+        {
+            listed.push(window);
+        }
+    }
+    for (z, window) in listed.into_iter().enumerate() {
         let visible = unsafe { IsWindowVisible(window).as_bool() };
         let cloaked = cloaked(window);
         if !args.include_invisible && (!visible || cloaked) {
             continue;
         }
         let title = title(window);
-        if !args.include_untitled && title.is_empty() {
+        let pid = pid(window);
+        let class = shell::class(window);
+        let shell_surface = (visible && !cloaked)
+            .then(|| shell::surface(&class, pid))
+            .flatten();
+        if !args.include_untitled && title.is_empty() && shell_surface.is_none() {
             continue;
         }
         let Ok(rect) = rect(window) else { continue };
@@ -315,15 +391,16 @@ pub(crate) fn window_list(args: WindowList) -> ToolResult {
             truncated = true;
             break;
         }
-        let pid = pid(window);
-        let mut class = [0u16; 256];
-        unsafe { GetClassNameW(window, &mut class) };
-        entries.push(json!({"windowHandle":hex(window),"windowHandleDecimal":(window.0 as usize).to_string(),
+        let mut entry = json!({"windowHandle":hex(window),"windowHandleDecimal":(window.0 as usize).to_string(),
             "title":title,"processId":pid,"processName":processes.get(&pid).map_or("",String::as_str),
-            "className":wide(&class),"bounds":bounds(rect),"isVisible":visible,
+            "className":class,"bounds":bounds(rect),"isVisible":visible,
             "isEnabled":unsafe { IsWindowEnabled(window).as_bool() },
             "isCloaked":cloaked,"isMinimized":unsafe { IsIconic(window).as_bool() },
-            "isMaximized":unsafe { IsZoomed(window).as_bool() },"isForeground":window == foreground,"zOrder":z}));
+            "isMaximized":unsafe { IsZoomed(window).as_bool() },"isForeground":window == foreground,"zOrder":z});
+        if let Some(surface) = shell_surface {
+            entry["shellSurface"] = json!(surface.name());
+        }
+        entries.push(entry);
     }
     Ok(json!({"windows":entries,"count":entries.len(),"maxWindows":max,"truncated":truncated}))
 }
@@ -371,14 +448,75 @@ fn move_window(args: MoveWindow) -> ToolResult {
     let minimized = unsafe { IsIconic(window).as_bool() };
     let maximized = unsafe { IsZoomed(window).as_bool() };
     let restore = (minimized || maximized) && args.restore_if_needed.unwrap_or(true);
+    let identity = window_identity(window)?;
+    shell::require_input_desktop(&[window])?;
+    let mut settled = 0;
+    let normal = || !unsafe { IsIconic(window).as_bool() || IsZoomed(window).as_bool() };
     if restore {
         let _ = unsafe { ShowWindowAsync(window, SW_RESTORE) };
+        if !wait_until(Duration::from_millis(800), || {
+            settled = if window_identity(window).ok() == Some(identity) && normal() {
+                settled + 1
+            } else {
+                0
+            };
+            settled >= 3
+        }) {
+            return Err(ToolError::new(
+                "WINDOW_MOVE_FAILED",
+                "The window did not finish restoring before move",
+            ));
+        }
     }
-    unsafe { SetWindowPos(window, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE) }
-        .map_err(|error| os("WINDOW_MOVE_FAILED", error))?;
+    if !normal() || window_identity(window)? != identity {
+        return Err(ToolError::new(
+            "WINDOW_MOVE_FAILED",
+            "The requested window is no longer in a movable state",
+        ));
+    }
+    shell::require_input_desktop(&[window])?;
+    unsafe {
+        SetWindowPos(
+            window,
+            None,
+            x,
+            y,
+            w,
+            h,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        )
+    }
+    .map_err(|error| os("WINDOW_MOVE_FAILED", error))?;
+    let requested = RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    };
+    let mut observed = None;
+    settled = 0;
+    if !wait_until(Duration::from_millis(800), || {
+        observed = (window_identity(window).ok() == Some(identity) && normal())
+            .then(|| rect(window).ok())
+            .flatten();
+        settled = if observed == Some(requested) {
+            settled + 1
+        } else {
+            0
+        };
+        settled >= 3
+    }) {
+        return Err(ToolError::new(
+            "WINDOW_MOVE_FAILED",
+            format!(
+                "The first move did not settle at the requested bounds. Observed: {}",
+                observed.map_or(Value::Null, bounds),
+            ),
+        ));
+    }
     Ok(
         json!({"windowHandle":hex(window),"wasMinimized":minimized,"wasMaximized":maximized,
-        "restored":restore,"bounds":bounds(rect(window)?)}),
+        "restored":restore,"bounds":bounds(observed.expect("verified rectangle"))}),
     )
 }
 
@@ -668,7 +806,14 @@ fn capture_png(area: RECT, width: i32, height: i32) -> ToolResult<Vec<u8>> {
 }
 
 fn click(args: Click) -> ToolResult {
-    let window = handle(&args.expected_foreground_window_handle)?;
+    let foreground = handle(&args.expected_foreground_window_handle)?;
+    let window = args
+        .expected_hit_window_handle
+        .as_deref()
+        .map(handle)
+        .transpose()?
+        .unwrap_or(foreground);
+    let separate = window != foreground;
     let button = args
         .button
         .as_deref()
@@ -701,13 +846,33 @@ fn click(args: Click) -> ToolResult {
         ));
     }
     let process = pid(window);
+    let foreground_process = pid(foreground);
     let name = title(window);
+    let shell_surface = if separate {
+        if args.expected_process_id != Some(process) || count != 1 {
+            return Err(ToolError::invalid(
+                "A separate Shell target requires its process ID and a single click",
+            ));
+        }
+        Some(
+            shell::surface(&shell::class(window), process).ok_or_else(|| {
+                ToolError::new(
+                    "SCREEN_HIT_TARGET_MISMATCH",
+                    "A separate target must be a Windows Start Menu or taskbar surface",
+                )
+            })?,
+        )
+    } else {
+        None
+    };
     let point = POINT {
         x: args.x,
         y: args.y,
     };
     let guard = || -> ToolResult<HWND> {
-        if unsafe { GetForegroundWindow() } != window
+        shell::require_input_desktop(&[foreground, window])?;
+        if unsafe { GetForegroundWindow() } != foreground
+            || pid(foreground) != foreground_process
             || pid(window) != process
             || args
                 .expected_process_id
@@ -723,8 +888,17 @@ fn click(args: Click) -> ToolResult {
             ));
         }
         let hit = unsafe { WindowFromPoint(point) };
+        let mut gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetGUIThreadInfo(0, &mut gui) }
+            .map_err(|error| os("SCREEN_FOREGROUND_MISMATCH", error))?;
         if !contains(rect(window)?, point.x, point.y)
             || unsafe { GetAncestor(hit, GA_ROOT) } != window
+            || !gui.hwndCapture.is_invalid()
+                && unsafe { GetAncestor(gui.hwndCapture, GA_ROOT) } != window
+            || separate && (!unsafe { IsWindowVisible(window) }.as_bool() || cloaked(window))
         {
             return Err(ToolError::new(
                 "SCREEN_HIT_TARGET_MISMATCH",
@@ -733,7 +907,7 @@ fn click(args: Click) -> ToolResult {
         }
         Ok(hit)
     };
-    guard()?;
+    let initial_hit = guard()?;
     unsafe { SetCursorPos(args.x, args.y) }.map_err(|error| os("SCREEN_INPUT_FAILED", error))?;
     let mut hit = HWND::default();
     for i in 0..count {
@@ -741,17 +915,28 @@ fn click(args: Click) -> ToolResult {
             std::thread::sleep(Duration::from_millis(50));
         }
         hit = guard()?;
+        input::require_cursor(point)?;
+        if (separate && hit != initial_hit) || unsafe { GetForegroundWindow() } != foreground {
+            return Err(ToolError::new(
+                "SCREEN_HIT_TARGET_MISMATCH",
+                "The verified hit or foreground changed before input",
+            ));
+        }
         // Send down and up together so no mouse button is held between guard checks.
         send_input(&[mouse_event(down), mouse_event(up)], "SCREEN_INPUT_FAILED")?;
     }
     let root = unsafe { GetAncestor(window, GA_ROOTOWNER) };
-    Ok(
-        json!({"guard":{"expectedForegroundWindowHandle":hex(window),"actualForegroundWindowHandle":hex(window),
-        "expectedRootOwnerWindowHandle":hex(root),"actualRootOwnerWindowHandle":hex(root),
+    let foreground_root = unsafe { GetAncestor(foreground, GA_ROOTOWNER) };
+    let mut result = json!({"guard":{"expectedForegroundWindowHandle":hex(foreground),"actualForegroundWindowHandle":hex(foreground),
+        "expectedRootOwnerWindowHandle":hex(foreground_root),"actualRootOwnerWindowHandle":hex(foreground_root),
         "title":name,"processId":process,"processName":processes()?.get(&process).map_or("",String::as_str)},
         "virtualScreenBounds":bounds(virtual_screen(&monitors)),"monitorIndex":index,"x":args.x,"y":args.y,
-        "hitWindowHandle":hex(hit),"hitRootOwnerWindowHandle":hex(root),"button":button,"clickCount":count,"clicked":true}),
-    )
+        "hitWindowHandle":hex(hit),"hitRootOwnerWindowHandle":hex(root),"button":button,"clickCount":count,"clicked":true});
+    if let Some(surface) = shell_surface {
+        result["guard"]["expectedHitWindowHandle"] = json!(hex(window));
+        result["guard"]["shellSurface"] = json!(surface.name());
+    }
+    Ok(result)
 }
 
 fn mouse_event(flags: MOUSE_EVENT_FLAGS) -> INPUT {
@@ -815,6 +1000,14 @@ fn keyboard(command: &str, args: Keyboard) -> ToolResult {
     if args.focus_window.unwrap_or(true) {
         focus(window)?;
     }
+    shell::require_input_desktop(&[window])?;
+    require_foreground(window)?;
+    if pid(window) != process {
+        return Err(ToolError::new(
+            "UI_FOREGROUND_MISMATCH",
+            "Window process changed",
+        ));
+    }
     let targeted = args.selector.has_filter();
     let mut target = if targeted {
         uia::focus_control(window, &args.selector)?
@@ -877,7 +1070,7 @@ fn key_event(key: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
 }
 
 fn extended_key(key: u16) -> KEYBD_EVENT_FLAGS {
-    if matches!(key, 0x21..=0x28 | 0x2d..=0x2e | 0x5b) {
+    if matches!(key, 0x21..=0x28 | 0x2d..=0x2e | 0x5b..=0x5c) {
         KEYEVENTF_EXTENDEDKEY
     } else {
         KEYBD_EVENT_FLAGS(0)
@@ -886,12 +1079,16 @@ fn extended_key(key: u16) -> KEYBD_EVENT_FLAGS {
 
 fn key_code(name: &str, modifier: bool) -> Option<u16> {
     let upper = name.to_ascii_uppercase();
+    match upper.as_str() {
+        "WIN" | "LWIN" => return Some(VK_LWIN.0),
+        "RWIN" => return Some(VK_RWIN.0),
+        _ => {}
+    }
     if modifier {
         return match upper.as_str() {
             "CTRL" | "CONTROL" => Some(0x11),
             "ALT" => Some(0x12),
             "SHIFT" => Some(0x10),
-            "WIN" => Some(0x5b),
             _ => None,
         };
     }
@@ -981,6 +1178,7 @@ struct Screenshot {
 #[serde(rename_all = "camelCase")]
 struct Click {
     expected_foreground_window_handle: String,
+    expected_hit_window_handle: Option<String>,
     x: i32,
     y: i32,
     monitor_index: Option<i32>,
@@ -1015,4 +1213,269 @@ struct ProcessList {
     name_contains: Option<String>,
     include_windowless: Option<bool>,
     max_results: Option<i32>,
+}
+
+#[cfg(test)]
+mod click_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use windows::core::w;
+
+    #[test]
+    fn windows_keys_are_extended_for_both_standalone_keys_and_chords() {
+        for (name, expected) in [("WIN", VK_LWIN), ("LWIN", VK_LWIN), ("RWIN", VK_RWIN)] {
+            for modifier in [true, false] {
+                let key = key_code(name, modifier).unwrap();
+                assert_eq!(key, expected.0);
+                let down = key_event(key, 0, extended_key(key));
+                let up = key_event(key, 0, extended_key(key) | KEYEVENTF_KEYUP);
+                unsafe {
+                    assert_eq!(down.Anonymous.ki.dwFlags, KEYEVENTF_EXTENDEDKEY);
+                    assert_eq!(
+                        up.Anonymous.ki.dwFlags,
+                        KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the active interactive Windows desktop"]
+    fn foreground_window_click_toggles_a_real_win32_checkbox() {
+        enable_physical_coordinates();
+        let list = monitors().unwrap();
+        let monitor = list
+            .iter()
+            .find(|monitor| !monitor.primary)
+            .unwrap_or(&list[0]);
+        let origin = monitor.work;
+        let (ready, handle) = mpsc::channel();
+        let (stop, stopped) = mpsc::channel::<()>();
+        let window_thread = std::thread::spawn(move || unsafe {
+            let window = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                w!("STATIC"),
+                w!("AgentBridge physical click test"),
+                WS_POPUP | WS_CAPTION | WS_VISIBLE,
+                origin.left + 30,
+                origin.top + 30,
+                240,
+                140,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let checkbox = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("BUTTON"),
+                w!("AgentBridge checkbox"),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+                10,
+                10,
+                200,
+                30,
+                Some(window),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let peer = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                w!("STATIC"),
+                w!("AgentBridge focus peer fixture"),
+                WS_POPUP | WS_CAPTION | WS_VISIBLE,
+                origin.left + 290,
+                origin.top + 30,
+                235,
+                120,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let _ = SetForegroundWindow(window);
+            ready.send((hex(window), hex(checkbox), hex(peer))).unwrap();
+            let mut message = MSG::default();
+            while matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = DestroyWindow(peer);
+            let _ = DestroyWindow(window);
+        });
+        let (window, checkbox, peer) = handle.recv_timeout(Duration::from_secs(4)).unwrap();
+        let child = self::handle(&checkbox).unwrap();
+        let box_rect = rect(child).unwrap();
+        let fixture = self::handle(&window).unwrap();
+        // Activate only the test-owned window with a real caption click when
+        // Windows denies programmatic foreground activation in the test runner.
+        let activate = || -> ToolResult<()> {
+            if require_foreground(fixture).is_ok() {
+                return Ok(());
+            }
+            let area = rect(fixture)?;
+            let point = POINT {
+                x: area.left + (area.right - area.left) / 2,
+                y: area.top + 14,
+            };
+            let foreground = unsafe { GetForegroundWindow() };
+            shell::require_input_desktop(&[fixture, foreground])?;
+            unsafe { SetCursorPos(point.x, point.y) }
+                .map_err(|error| os("SCREEN_INPUT_FAILED", error))?;
+            input::require_cursor(point)?;
+            let hit = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
+            if hit != fixture || unsafe { GetForegroundWindow() } != foreground {
+                return Err(ToolError::new(
+                    "SCREEN_HIT_TARGET_MISMATCH",
+                    "Test caption is no longer at the verified point",
+                ));
+            }
+            send_input(
+                &[
+                    mouse_event(MOUSEEVENTF_LEFTDOWN),
+                    mouse_event(MOUSEEVENTF_LEFTUP),
+                ],
+                "SCREEN_INPUT_FAILED",
+            )?;
+            for _ in 0..25 {
+                if require_foreground(fixture).is_ok() {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            require_foreground(fixture)
+        };
+        let clicked = activate().and_then(|()| {
+            assert_eq!(
+                execute("WindowFocusCommand", json!({"windowHandle":peer}))?["isForeground"],
+                true
+            );
+            assert_eq!(
+                execute("WindowFocusCommand", json!({"windowHandle":window}))?["isForeground"],
+                true
+            );
+            assert_eq!(
+                execute("WindowFocusCommand", json!({"windowHandle":checkbox}))
+                    .unwrap_err()
+                    .code(),
+                "WINDOW_FOCUS_FAILED"
+            );
+            execute(
+                "ScreenClickCommand",
+                json!({
+                    "expectedForegroundWindowHandle":window,"expectedProcessId":std::process::id(),
+                    "expectedWindowTitle":"AgentBridge physical click test",
+                    "x":box_rect.left+8,"y":(box_rect.top+box_rect.bottom)/2
+                }),
+            )
+        });
+        let checked = || unsafe { SendMessageW(child, BM_GETCHECK, None, None) }.0;
+        let wait_checked = |expected| {
+            wait_until(Duration::from_millis(500), || checked() == expected);
+            checked()
+        };
+        let state = if clicked.is_ok() {
+            wait_checked(1)
+        } else {
+            checked()
+        };
+        let finish = || -> ToolResult<(isize, isize)> {
+            let area = rect(fixture)?;
+            execute(
+                "WindowClickCommand",
+                json!({
+                    "windowHandle":window, "expectedProcessId":std::process::id(),
+                    "expectedWindowTitle":"AgentBridge physical click test",
+                    "x":box_rect.left+8-area.left,"y":(box_rect.top+box_rect.bottom)/2-area.top
+                }),
+            )?;
+            let after_click = wait_checked(0);
+            let hotkey = execute(
+                "UiPressKeyCommand",
+                json!({
+                    "windowHandle":window,"keys":"SPACE","name":"AgentBridge checkbox","controlType":"CheckBox"
+                }),
+            )?;
+            assert_eq!(hotkey["inputsSent"], 2);
+            let after_key = wait_checked(1);
+            Ok((after_click, after_key))
+        };
+        let follow_up = if clicked.is_ok() {
+            finish().map(Some)
+        } else {
+            Ok(None)
+        };
+        let _ = stop.send(());
+        window_thread.join().unwrap();
+        assert_eq!(clicked.unwrap()["clicked"], true);
+        assert_eq!(state, 1, "The real checkbox must receive the click");
+        assert_eq!(follow_up.unwrap(), Some((0, 1)));
+    }
+
+    #[test]
+    #[ignore = "requires the active interactive Windows desktop"]
+    fn maximized_window_is_restored_and_moved_in_one_call() {
+        enable_physical_coordinates();
+        let list = monitors().unwrap();
+        let area = list
+            .iter()
+            .find(|monitor| !monitor.primary)
+            .unwrap_or(&list[0])
+            .work;
+        let (ready, receiver) = mpsc::channel();
+        let (stop, stopped) = mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || unsafe {
+            let window = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("AgentBridge restore fixture"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_MAXIMIZE,
+                area.left + 45,
+                area.top + 45,
+                400,
+                240,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            ready.send(hex(window)).unwrap();
+            let mut message = MSG::default();
+            while matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = DestroyWindow(window);
+        });
+        let handle = receiver.recv_timeout(Duration::from_secs(4)).unwrap();
+        let x = area.left + 65;
+        let y = area.top + 65;
+        let moved = execute(
+            "WindowMoveCommand",
+            json!({"windowHandle":handle,"x":x,"y":y,"width":430,"height":255}),
+        );
+        let actual = rect(self::handle(&handle).unwrap());
+        let _ = stop.send(());
+        thread.join().unwrap();
+        let result = moved.unwrap();
+        assert_eq!(result["wasMaximized"], true);
+        assert_eq!(result["restored"], true);
+        assert_eq!(
+            result["bounds"],
+            json!({"x":x,"y":y,"width":430,"height":255})
+        );
+        assert_eq!(bounds(actual.unwrap()), result["bounds"]);
+    }
 }

@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, time::Duration};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use crate::{compat, external, tools::TOOLS};
+use crate::{compat, external, shared, shared_profile::Profile, tools::TOOLS};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Source {
@@ -19,6 +19,7 @@ pub struct Catalog {
     pub ready: bool,
     pub assignments: Option<BTreeMap<String, String>>,
     pub limit: usize,
+    pub shared: bool,
 }
 
 pub struct Row {
@@ -115,6 +116,32 @@ mod tests {
         assert!(read.matches_search("fs_read"));
         assert!(!read.matches_search("ui automation"));
     }
+
+    #[tokio::test]
+    async fn shared_health_loads_a_catalog_without_legacy_a_b_endpoints() -> Result<()> {
+        use axum::{Json, Router, routing::get};
+        use serde_json::json;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let app = Router::new().route(
+            "/healthz",
+            get(|| async {
+                Json(json!({"service":"AgentBridge.Gateway","runtime":"rust","mode":"shared"}))
+            }),
+        );
+        let server = tokio::spawn(async { axum::serve(listener, app).await });
+        let result = gateway(&endpoint, None).await;
+        server.abort();
+
+        let catalog = result?;
+        assert!(catalog.shared && catalog.ready);
+        assert!(catalog.assignments.is_none());
+        assert!(catalog.tools.iter().any(|row| row.name == "device_pair"));
+        assert!(catalog.tools.iter().any(|row| row.name == "fs_read"));
+        assert!(catalog.tools.iter().all(|row| row.shard == "Shared"));
+        Ok(())
+    }
 }
 
 impl Row {
@@ -202,6 +229,19 @@ impl Catalog {
 pub async fn gateway(endpoint: &str, token: Option<String>) -> Result<Catalog> {
     let base = compat::validate_url(endpoint)?;
     let http = compat::http_client(&base)?;
+    let health = http
+        .get(base.join("healthz")?)
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await;
+    if let Ok(response) = health
+        && let Ok(value) = response.json::<serde_json::Value>().await
+        && value["service"] == "AgentBridge.Gateway"
+        && value["runtime"] == "rust"
+        && value["mode"] == "shared"
+    {
+        return Ok(shared_gateway(&http, &base).await);
+    }
     let visibility = base.join("api/tools/visibility")?;
     let management = async {
         http.get(visibility)
@@ -308,5 +348,80 @@ pub async fn gateway(endpoint: &str, token: Option<String>) -> Result<Catalog> {
         tools,
         status: status.into(),
         ready: true,
+        shared: false,
     })
+}
+
+async fn shared_gateway(http: &reqwest::Client, base: &url::Url) -> Catalog {
+    if base.scheme() != "https" {
+        return shared_catalog(
+            shared::built_in_tool_names().map(str::to_owned),
+            [],
+            "Gateway Shared · Dùng địa chỉ HTTPS đã ghép để xem tool external",
+        );
+    }
+    let status = match Profile::load() {
+        Ok(Some(profile)) if profile.matches(base) => match profile.catalog(http, base).await {
+            Ok(snapshot) => {
+                return shared_catalog(
+                    snapshot.built_in,
+                    snapshot.external,
+                    if snapshot.online {
+                        "Gateway Shared · Danh mục của máy Windows đã ghép"
+                    } else {
+                        "Gateway Shared · Máy đã ghép đang offline"
+                    },
+                );
+            }
+            Err(error) => match error
+                .downcast_ref::<reqwest::Error>()
+                .and_then(|e| e.status())
+            {
+                Some(reqwest::StatusCode::NOT_FOUND) => {
+                    "Gateway Shared · Cần cập nhật Gateway để xem tool external"
+                }
+                Some(reqwest::StatusCode::UNAUTHORIZED) => {
+                    "Gateway Shared · Mã thiết bị không còn hợp lệ"
+                }
+                _ => "Gateway Shared · Chưa đọc được danh mục của máy đã ghép",
+            },
+        },
+        Ok(_) => "Gateway Shared · Ghép máy này để xem tool external",
+        Err(_) => "Gateway Shared · Không đọc được cấu hình ghép máy",
+    };
+    shared_catalog(shared::built_in_tool_names().map(str::to_owned), [], status)
+}
+
+fn shared_catalog(
+    built_in: impl IntoIterator<Item = String>,
+    external: impl IntoIterator<Item = String>,
+    status: &str,
+) -> Catalog {
+    let mut tools: Vec<_> = built_in
+        .into_iter()
+        .map(|name| (name, false))
+        .chain(external.into_iter().map(|name| (name, true)))
+        .map(|(name, external)| Row {
+            group: ToolGroup::for_tool(&name, external, ""),
+            source: if external {
+                name.split_once('.')
+                    .map_or("External MCP", |(provider, _)| provider)
+            } else {
+                "Gateway Shared"
+            }
+            .into(),
+            name,
+            shard: "Shared".into(),
+            enabled: true,
+            state: "Đang bật",
+        })
+        .collect();
+    tools.sort_by(|a, b| a.name.cmp(&b.name));
+    Catalog {
+        tools,
+        status: status.into(),
+        ready: true,
+        shared: true,
+        ..Default::default()
+    }
 }

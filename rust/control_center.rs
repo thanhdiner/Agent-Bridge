@@ -3,21 +3,22 @@ use std::{
     env,
     ffi::OsStr,
     fs,
-    io::Write,
+    io::{PipeWriter, Write},
     net::IpAddr,
-    os::windows::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    time::Duration,
+    process::{Command, Stdio},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use process_wrap::tokio::{ChildWrapper, CommandWrap, CreationFlags, JobObject, KillOnDrop};
 use serde::Deserialize;
 use serde_json::Value;
 use windows::{
     Win32::{
         Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, GetVolumeNameForVolumeMountPointW},
-        System::WindowsProgramming::DRIVE_FIXED,
+        System::{Threading::CREATE_NO_WINDOW, WindowsProgramming::DRIVE_FIXED},
     },
     core::PCWSTR,
 };
@@ -25,6 +26,7 @@ use windows::{
 use crate::{
     compat, external,
     files::{WorkspaceConfig, Workspaces},
+    lifecycle::{BoundedLog, RestartPolicy},
     shared_profile::Profile,
 };
 
@@ -402,7 +404,7 @@ fn parse_config(data: Option<&[u8]>) -> Result<Value> {
     Ok(root)
 }
 
-fn optional_file(path: &Path) -> Result<Option<Vec<u8>>> {
+pub(crate) fn optional_file(path: &Path) -> Result<Option<Vec<u8>>> {
     match fs::read(path) {
         Ok(data) => Ok(Some(data)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -410,7 +412,7 @@ fn optional_file(path: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
-fn atomic_save(path: &Path, data: &[u8], expected: Option<&[u8]>) -> Result<()> {
+pub(crate) fn atomic_save(path: &Path, data: &[u8], expected: Option<&[u8]>) -> Result<()> {
     let dir = path.parent().context("Cấu hình không có thư mục cha")?;
     fs::create_dir_all(dir)?;
     let mut staged = tempfile::NamedTempFile::new_in(dir)?;
@@ -471,14 +473,76 @@ pub fn legacy_binary(component: &str) -> Result<PathBuf> {
         .with_context(|| format!("Không tìm thấy {file_name} của AgentBridge"))
 }
 
-pub struct ManagedProcess(Option<Child>);
+pub struct ManagedProcess {
+    running: Option<RunningProcess>,
+    log: Option<Arc<Mutex<BoundedLog>>>,
+    drains: Vec<std::thread::JoinHandle<()>>,
+    lifetime: ProcessLifetime,
+    quiet: bool,
+}
+
+#[derive(Clone, Copy)]
+enum ProcessLifetime {
+    Job,
+    ParentPipe,
+    Leader,
+}
+
+struct RunningProcess {
+    child: Box<dyn ChildWrapper>,
+    pid: u32,
+    started: Instant,
+    _parent_pipe: Option<PipeWriter>,
+}
+
+struct SupervisedProcess {
+    process: ManagedProcess,
+    restart: RestartPolicy,
+}
+
+impl SupervisedProcess {
+    fn new() -> Self {
+        Self {
+            process: ManagedProcess::empty(),
+            restart: RestartPolicy::new(Instant::now()),
+        }
+    }
+
+    fn poll(&mut self, label: &str) -> Result<Option<u32>> {
+        let started = self.process.running.as_ref().map(|child| child.started);
+        let pid = self.process.pid();
+        if let (None, Some(started)) = (pid, started) {
+            let delay = self.restart.failed(Instant::now(), started.elapsed());
+            bail!("{label} stopped. Next attempt in {} s.", delay.as_secs());
+        }
+        Ok(pid)
+    }
+
+    fn start(&mut self, command: Command, log_path: &Path) -> Result<()> {
+        if self.restart.ready(Instant::now()) {
+            self.process.spawn_at(command, log_path).map_err(|error| {
+                let delay = self.restart.failed(Instant::now(), Duration::ZERO);
+                error.context(format!(
+                    "Starting {}. Next attempt in {} s.",
+                    log_path.display(),
+                    delay.as_secs()
+                ))
+            })?;
+        }
+        Ok(())
+    }
+}
 
 pub struct SharedHost {
     endpoint: url::Url,
     oauth_authority: url::Url,
     ngrok: PathBuf,
-    gateway: ManagedProcess,
-    tunnel: ManagedProcess,
+    gateway: SupervisedProcess,
+    tunnel: SupervisedProcess,
+    readiness_file: PathBuf,
+    readiness_token: String,
+    log_dir: PathBuf,
+    setup: Option<crate::setup::HostSettings>,
 }
 
 impl SharedHost {
@@ -490,13 +554,25 @@ impl SharedHost {
             ngrok_path: PathBuf,
         }
 
-        let settings_path = rust_data().join("shared-host.json");
-        let settings: Settings = serde_json::from_slice(
-            &fs::read(&settings_path)
-                .with_context(|| format!("Read {}", settings_path.display()))?,
-        )
-        .context("Read Shared Gateway host settings")?;
         let endpoint = crate::shared_auth::https_origin(endpoint)?;
+        let setup = crate::setup::load_host()?;
+        let settings = if let Some(saved) = &setup {
+            ensure!(
+                saved.origin()? == endpoint,
+                "The address differs from the committed Setup Wizard host"
+            );
+            Settings {
+                oauth_authority: saved.issuer.clone(),
+                ngrok_path: saved.ngrok.clone(),
+            }
+        } else {
+            let settings_path = rust_data().join("shared-host.json");
+            serde_json::from_slice(
+                &fs::read(&settings_path)
+                    .with_context(|| format!("Read {}", settings_path.display()))?,
+            )
+            .context("Read Shared Gateway host settings")?
+        };
         let oauth_authority = crate::shared_auth::https_origin(&settings.oauth_authority)?;
         ensure!(
             endpoint.path() == "/" && oauth_authority.path() == "/",
@@ -506,63 +582,178 @@ impl SharedHost {
             settings.ngrok_path.is_absolute() && settings.ngrok_path.is_file(),
             "Set ngrokPath to the installed ngrok executable"
         );
-        let mut host = Self {
+        let log_dir = rust_data().join("logs");
+        fs::create_dir_all(&log_dir)?;
+        let mut tunnel = SupervisedProcess::new();
+        tunnel.process.quiet = setup.is_some();
+        Ok(Self {
             endpoint,
             oauth_authority,
             ngrok: settings.ngrok_path,
-            gateway: ManagedProcess::empty(),
-            tunnel: ManagedProcess::empty(),
-        };
-        host.keep_running()?;
-        Ok(host)
+            gateway: SupervisedProcess::new(),
+            tunnel,
+            readiness_file: rust_data().join("instance-locks/shared-gateway-ready"),
+            readiness_token: String::new(),
+            log_dir,
+            setup,
+        })
+    }
+
+    pub fn endpoint(&self) -> &str {
+        self.endpoint.as_str()
+    }
+
+    pub fn is_setup_managed(&self) -> bool {
+        self.setup.is_some()
     }
 
     pub fn keep_running(&mut self) -> Result<()> {
-        const LISTEN: &str = "127.0.0.1:5230";
-        if self.gateway.pid().is_none() {
-            let mut command = Command::new(env::current_exe()?);
-            command
-                .arg("shared-server")
-                .env("AGENTBRIDGE_SHARED_LISTEN", LISTEN)
-                .env("Security__PublicBaseUrl", self.endpoint.as_str())
-                .env("Security__OAuth__Authority", self.oauth_authority.as_str())
-                .env(
-                    "Security__OAuth__Audience",
-                    self.endpoint.join("mcp")?.as_str(),
-                )
-                .env(
-                    "SharedGateway__DeviceStorePath",
-                    crate::shared_store::default_path(),
-                );
-            self.gateway.spawn(command, "shared-gateway.log")?;
+        if let Some(current) = &self.setup
+            && let Some(saved) = crate::setup::load_host()?
+            && current != &saved
+        {
+            ensure!(
+                saved.origin()? == self.endpoint && saved.issuer == current.issuer,
+                "A different origin or issuer needs an explicit gateway migration"
+            );
+            self.tunnel.process.stop()?;
+            self.ngrok = saved.ngrok.clone();
+            self.setup = Some(saved);
+            self.tunnel.restart = RestartPolicy::new(Instant::now());
         }
-        if self.tunnel.pid().is_none() {
-            let mut command = Command::new(&self.ngrok);
-            command
-                .args(["http", &format!("http://{LISTEN}")])
-                .args(["--url", &self.endpoint.origin().ascii_serialization()])
-                .args(["--inspect=false", "--log=stdout", "--log-level=warn"]);
-            self.tunnel.spawn(command, "shared-ngrok.log")?;
+        self.reconcile(Self::gateway_command, Self::tunnel_command)
+    }
+
+    fn reconcile(
+        &mut self,
+        gateway_command: impl FnOnce(&Self) -> Result<Command>,
+        tunnel_command: impl FnOnce(&Self) -> Result<Command>,
+    ) -> Result<()> {
+        let gateway = self.gateway.poll("Shared Gateway");
+        if !matches!(gateway, Ok(Some(_))) {
+            self.tunnel.process.stop()?;
+            gateway?;
+            if !self.gateway.restart.ready(Instant::now()) {
+                return Ok(());
+            }
+            self.readiness_token = uuid::Uuid::new_v4().to_string();
+            return self.gateway.start(
+                gateway_command(self)?,
+                &self.log_dir.join("shared-gateway.log"),
+            );
+        }
+        if !fs::read_to_string(&self.readiness_file)
+            .is_ok_and(|token| token == self.readiness_token)
+        {
+            let started = self.gateway.process.running.as_ref().unwrap().started;
+            if started.elapsed() >= Duration::from_secs(60) {
+                self.gateway.process.stop()?;
+                let delay = self.gateway.restart.failed(Instant::now(), Duration::ZERO);
+                bail!(
+                    "Shared Gateway startup timed out. Next attempt in {} s.",
+                    delay.as_secs()
+                );
+            }
+            return Ok(());
+        }
+        if self.tunnel.poll("Shared tunnel")?.is_none() && self.tunnel.restart.ready(Instant::now())
+        {
+            self.tunnel.start(
+                tunnel_command(self)?,
+                &self.log_dir.join("shared-ngrok.log"),
+            )?;
         }
         Ok(())
+    }
+
+    const LISTEN: &str = "127.0.0.1:5230";
+
+    fn gateway_command(&self) -> Result<Command> {
+        let mut command = Command::new(env::current_exe()?);
+        if self.setup.is_some() {
+            command.env("AGENTBRIDGE_SETUP_READ_ONLY", "1");
+        } else {
+            command.env_remove("AGENTBRIDGE_SETUP_READ_ONLY");
+        }
+        command
+            .arg("shared-server")
+            .env("AGENTBRIDGE_SHARED_LISTEN", Self::LISTEN)
+            .env("AGENTBRIDGE_SHARED_READY_FILE", &self.readiness_file)
+            .env("AGENTBRIDGE_SHARED_READY_TOKEN", &self.readiness_token)
+            .env("Security__PublicBaseUrl", self.endpoint.as_str())
+            .env("Security__OAuth__Authority", self.oauth_authority.as_str())
+            .env(
+                "Security__OAuth__Audience",
+                self.endpoint.join("mcp")?.as_str(),
+            )
+            .env(
+                "SharedGateway__DeviceStorePath",
+                if self.setup.is_some() {
+                    rust_data().join("setup/devices.json")
+                } else {
+                    crate::shared_store::default_path()
+                },
+            );
+        Ok(command)
+    }
+
+    fn tunnel_command(&self) -> Result<Command> {
+        let mut command = Command::new(&self.ngrok);
+        command
+            .args(["http", &format!("http://{}", Self::LISTEN)])
+            .args(["--url", &self.endpoint.origin().ascii_serialization()])
+            .args(["--inspect=false", "--log=stdout", "--log-level=warn"]);
+        if let Some(setup) = &self.setup {
+            let secret = setup.authtoken()?;
+            command
+                .env("NGROK_AUTHTOKEN", secret.as_str())
+                .arg("--config")
+                .arg(crate::setup::ngrok_config()?);
+        }
+        Ok(command)
     }
 }
 
 impl ManagedProcess {
     pub fn empty() -> Self {
-        Self(None)
+        Self::new(ProcessLifetime::Job)
+    }
+
+    pub fn gateway_agent() -> Self {
+        Self::new(ProcessLifetime::ParentPipe)
+    }
+
+    pub fn legacy_agent() -> Self {
+        Self::new(ProcessLifetime::Leader)
+    }
+
+    fn new(lifetime: ProcessLifetime) -> Self {
+        Self {
+            running: None,
+            log: None,
+            drains: Vec::new(),
+            lifetime,
+            quiet: false,
+        }
     }
 
     pub fn pid(&mut self) -> Option<u32> {
-        let child = self.0.as_mut()?;
-        if child.try_wait().ok()?.is_none() {
-            return Some(child.id());
+        let running = self.running.as_mut()?;
+        let leader = match self.lifetime {
+            ProcessLifetime::Job => running.child.inner_mut(),
+            _ => running.child.as_mut(),
+        };
+        if !matches!(leader.try_wait(), Ok(Some(_))) {
+            return Some(running.pid);
         }
-        self.0 = None;
+        self.running = None;
         None
     }
 
     pub fn start_rust(&mut self, endpoint: &str, config: &Path, desktop: bool) -> Result<u32> {
+        if let Some(pid) = self.pid() {
+            return Ok(pid);
+        }
         let mut command = Command::new(env::current_exe()?);
         command
             .arg("gateway")
@@ -610,7 +801,9 @@ impl ManagedProcess {
     }
 
     fn start(&mut self, mut command: Command, endpoint: &str, log_name: &str) -> Result<u32> {
-        ensure!(self.pid().is_none(), "Tiến trình do GUI quản lý đang chạy");
+        if let Some(pid) = self.pid() {
+            return Ok(pid);
+        }
         let base = compat::validate_url(endpoint)?;
         command.env_remove(compat::TOKEN_ENV);
         let token = env::var_os("LOCALMCP_AGENT_TOKEN").filter(|value| !value.is_empty());
@@ -635,41 +828,106 @@ impl ManagedProcess {
         self.spawn(command, log_name)
     }
 
-    fn spawn(&mut self, mut command: Command, log_name: &str) -> Result<u32> {
-        ensure!(self.pid().is_none(), "Tiến trình do GUI quản lý đang chạy");
+    fn spawn(&mut self, command: Command, log_name: &str) -> Result<u32> {
         let directory = rust_data().join("logs");
         fs::create_dir_all(&directory)?;
-        let log = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(directory.join(log_name))?;
-        let child = command
-            .creation_flags(HIDDEN)
-            .stdin(Stdio::null())
-            .stdout(log.try_clone()?)
-            .stderr(log)
-            .spawn()?;
-        let pid = child.id();
-        self.0 = Some(child);
+        self.spawn_at(command, &directory.join(log_name))
+    }
+
+    fn spawn_at(&mut self, mut command: Command, log_path: &Path) -> Result<u32> {
+        if let Some(pid) = self.pid() {
+            return Ok(pid);
+        }
+        self.drains.retain(|thread| !thread.is_finished());
+        ensure!(
+            self.drains.len() <= 2,
+            "Previous managed process logs are still draining"
+        );
+        let log = if self.quiet {
+            None
+        } else {
+            Some(match &self.log {
+                Some(log) => log.clone(),
+                None => {
+                    let log = Arc::new(Mutex::new(BoundedLog::open(log_path.to_owned())?));
+                    self.log = Some(log.clone());
+                    log
+                }
+            })
+        };
+        // A desktop agent may intentionally launch applications that outlive
+        // it. A parent-only pipe avoids putting those apps in the GUI's job.
+        let parent_pipe = if matches!(self.lifetime, ProcessLifetime::ParentPipe) {
+            let (reader, writer) = std::io::pipe()?;
+            command
+                .stdin(reader)
+                .env(crate::lifecycle::PARENT_PIPE_ENV, "1");
+            Some(writer)
+        } else {
+            command.stdin(Stdio::null());
+            None
+        };
+        if self.quiet {
+            command.stdout(Stdio::null()).stderr(Stdio::null());
+        } else {
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        }
+        let mut wrap = CommandWrap::from(tokio::process::Command::from(command));
+        wrap.wrap(CreationFlags(CREATE_NO_WINDOW)).wrap(KillOnDrop);
+        if matches!(self.lifetime, ProcessLifetime::Job) {
+            wrap.wrap(JobObject);
+        }
+        let mut child = wrap.spawn()?;
+        let pid = child.id().context("Managed child did not expose a PID")?;
+        if let Some(log) = log {
+            for pipe in [
+                child
+                    .stdout()
+                    .take()
+                    .context("Managed child stdout")?
+                    .into_owned_handle()?,
+                child
+                    .stderr()
+                    .take()
+                    .context("Managed child stderr")?
+                    .into_owned_handle()?,
+            ] {
+                self.drains
+                    .push(BoundedLog::drain(log.clone(), fs::File::from(pipe))?);
+            }
+        }
+        self.running = Some(RunningProcess {
+            child,
+            pid,
+            started: Instant::now(),
+            _parent_pipe: parent_pipe,
+        });
         Ok(pid)
     }
 
     pub fn stop(&mut self) -> Result<()> {
-        let Some(child) = &mut self.0 else {
+        if self.pid().is_none() {
+            return Ok(());
+        }
+        let Some(running) = &mut self.running else {
             return Ok(());
         };
-        if child.try_wait()?.is_none() {
-            child.kill()?;
-            child.wait()?;
+        running.child.start_kill()?;
+        // Wait briefly so immediate manual restart does not race the device lock.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let leader = match self.lifetime {
+            ProcessLifetime::Job => running.child.inner_mut(),
+            _ => running.child.as_mut(),
+        };
+        while leader.try_wait()?.is_none() {
+            ensure!(
+                Instant::now() < deadline,
+                "Managed process is still stopping"
+            );
+            std::thread::sleep(Duration::from_millis(10));
         }
-        self.0 = None;
+        self.running = None;
         Ok(())
-    }
-}
-
-impl Drop for ManagedProcess {
-    fn drop(&mut self) {
-        let _ = self.stop();
     }
 }
 
@@ -969,6 +1227,359 @@ pub fn assignment_map(value: Value) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
+
+    const HANDOFF_FIXTURE: &str = "AGENTBRIDGE_TEST_HANDOFF_FIXTURE";
+    const HANDOFF_ROOT: &str = "AGENTBRIDGE_TEST_HANDOFF_ROOT";
+    const HANDOFF_ORIGIN: &str = "https://handoff.example.test/";
+
+    struct HandoffChild(std::process::Child);
+
+    impl Drop for HandoffChild {
+        fn drop(&mut self) {
+            if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    fn handoff_fixture(root: &Path, role: &str) -> Result<Command> {
+        let mut command = Command::new(env::current_exe()?);
+        command
+            .args(["--exact", "control_center::tests::handoff_process_fixture"])
+            .env(HANDOFF_FIXTURE, role)
+            .env(HANDOFF_ROOT, root)
+            .stdout(Stdio::null());
+        Ok(command)
+    }
+
+    #[tokio::test]
+    async fn handoff_process_fixture() -> Result<()> {
+        use crate::gui_handoff::{Handoff, Launch, origin};
+        let Some(role) = env::var(HANDOFF_FIXTURE).ok() else {
+            return Ok(());
+        };
+        let root = PathBuf::from(env::var_os(HANDOFF_ROOT).context("Isolated data root")?);
+        if role == "client" || role == "recovery" {
+            let handoff = Handoff::new(&root.join("owner.lock"))?;
+            let launch = handoff.launch(Some(&origin(HANDOFF_ORIGIN)?))?;
+            ensure!(
+                match role.as_str() {
+                    "client" => matches!(launch, Launch::Forwarded),
+                    _ => matches!(launch, Launch::Owner(_)),
+                },
+                "Unexpected result for {role}"
+            );
+            return Ok(());
+        }
+        if role == "owner" {
+            let handoff = Handoff::new(&root.join("owner.lock"))?;
+            let Launch::Owner(_owner) = handoff.launch(None)? else {
+                bail!("Fixture could not acquire ownership");
+            };
+            let listener = handoff.listen(|| true)?;
+            fs::write(root.join("owner"), b"ready")?;
+            // Leave the handoff unacknowledged until the test kills this owner.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let _pending = loop {
+                if let Ok(request) = listener.requests.try_recv() {
+                    break request;
+                }
+                ensure!(Instant::now() < deadline, "No pending handoff");
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            };
+            fs::write(root.join("pending"), b"ready")?;
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            return Ok(());
+        }
+        let mut observed = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(root.join(&role))?;
+        writeln!(observed, "{}", std::process::id())?;
+        if role == "gateway" {
+            fs::write(
+                root.join("ready"),
+                env::var("AGENTBRIDGE_SHARED_READY_TOKEN")?,
+            )?;
+        }
+        if role == "agent" {
+            tokio::time::timeout(Duration::from_secs(20), crate::lifecycle::parent_closed())
+                .await??;
+        } else {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handoff_ordinary_gui_then_autostart_activates_one_supervisor_and_role_processes()
+    -> Result<()> {
+        verify_handoff_order(false).await
+    }
+
+    #[tokio::test]
+    async fn handoff_autostart_then_ordinary_gui_keeps_one_supervisor_and_role_processes()
+    -> Result<()> {
+        verify_handoff_order(true).await
+    }
+
+    async fn verify_handoff_order(host_first: bool) -> Result<()> {
+        use crate::gui_handoff::{Handoff, HostActivation, Launch, origin};
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let path = root.join("owner.lock");
+        let origin = origin(HANDOFF_ORIGIN)?;
+        let handoff = Handoff::new(&path)?;
+        let Launch::Owner(_owner) = handoff.launch(host_first.then_some(&origin))? else {
+            bail!("Fixture could not acquire ownership");
+        };
+        if host_first {
+            assert!(matches!(
+                Handoff::new(&path)?.launch(None)?,
+                Launch::Existing
+            ));
+        }
+        let mut clients = (0..6)
+            .map(|_| Ok(HandoffChild(handoff_fixture(root, "client")?.spawn()?)))
+            .collect::<Result<Vec<_>>>()?;
+        if !host_first {
+            // Model an owner still creating its window while autostart arrives.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let (wake, woken) = std::sync::mpsc::channel();
+        let listener = handoff.listen(move || wake.send(()).is_ok())?;
+        let mut activation = HostActivation::default();
+        let mut starts = 0;
+        let mut agent = ManagedProcess::gateway_agent();
+        let agent_pid = agent.spawn_at(handoff_fixture(root, "agent")?, &root.join("agent.log"))?;
+        let mut start_host = |origin: &url::Url| {
+            starts += 1;
+            Ok(SharedHost {
+                endpoint: origin.clone(),
+                oauth_authority: origin.clone(),
+                ngrok: PathBuf::new(),
+                gateway: SupervisedProcess::new(),
+                tunnel: SupervisedProcess::new(),
+                readiness_file: root.join("ready"),
+                readiness_token: String::new(),
+                log_dir: root.to_owned(),
+                setup: None,
+            })
+        };
+        if host_first {
+            assert!(activation.activate(origin.clone(), &mut start_host)?);
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            while woken.try_recv().is_ok() {
+                let request = listener.requests.try_recv()?;
+                if !request.reply.is_closed() {
+                    let result = activation.activate(request.origin, &mut start_host);
+                    let _ = request.reply.send(result.is_ok());
+                    result?;
+                }
+            }
+            if let Some(host) = activation.host_mut() {
+                host.reconcile(
+                    |host| {
+                        let mut command = handoff_fixture(root, "gateway")?;
+                        command.env("AGENTBRIDGE_SHARED_READY_TOKEN", &host.readiness_token);
+                        Ok(command)
+                    },
+                    |_| handoff_fixture(root, "tunnel"),
+                )?;
+            }
+            let exited = clients
+                .iter_mut()
+                .map(|client| client.0.try_wait())
+                .collect::<io::Result<Vec<_>>>()?;
+            if exited.iter().all(Option::is_some)
+                && fs::read_to_string(root.join("tunnel")).is_ok_and(|pid| pid.ends_with('\n'))
+            {
+                for result in exited.into_iter().flatten() {
+                    ensure!(result.success(), "Handoff client failed");
+                }
+                break;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "Fixture did not complete its handoff"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(starts, 1);
+        let host = activation.host_mut().context("One supervisor")?;
+        for (role, pid) in [
+            ("agent", Some(agent_pid)),
+            ("gateway", host.gateway.process.pid()),
+            ("tunnel", host.tunnel.process.pid()),
+        ] {
+            assert_eq!(
+                fs::read_to_string(root.join(role))?
+                    .lines()
+                    .collect::<Vec<_>>(),
+                [pid.context("Role process still running")?.to_string()],
+                "Expected exactly one launch for {role}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pending_handoff_can_take_ownership_after_the_gui_crashes() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let mut owner = HandoffChild(handoff_fixture(root, "owner")?.spawn()?);
+        let recovery = (|| -> Result<_> {
+            let end = Instant::now() + Duration::from_secs(5);
+            while !root.join("owner").exists() {
+                ensure!(
+                    Instant::now() < end,
+                    "Fixture owner did not open its listener"
+                );
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            let client = HandoffChild(handoff_fixture(root, "recovery")?.spawn()?);
+            while !root.join("pending").exists() {
+                ensure!(
+                    Instant::now() < end,
+                    "Fixture client did not send a handoff"
+                );
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Ok(client)
+        })();
+        let stopped = owner.0.kill().and_then(|()| owner.0.wait());
+        let status = recovery?.0.wait()?;
+        stopped?;
+        ensure!(status.success(), "Pending client did not take ownership");
+        Ok(())
+    }
+
+    fn long_lived_fixture() -> Command {
+        let mut command = Command::new("ping.exe");
+        command.args(["-n", "20", "127.0.0.1"]);
+        command
+    }
+
+    #[tokio::test]
+    async fn managed_process_starts_and_stops_idempotently_and_recovers_from_exit() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let log = directory.path().join("fixture.log");
+        let mut process = ManagedProcess::empty();
+        let pid = process.spawn_at(long_lived_fixture(), &log)?;
+        assert_eq!(process.spawn_at(long_lived_fixture(), &log)?, pid);
+        process.stop()?;
+        process.stop()?;
+        assert_eq!(process.pid(), None);
+
+        let mut crash = Command::new("cmd.exe");
+        crash.args(["/d", "/c", "exit", "31"]);
+        process.spawn_at(crash, &log)?;
+        let end = Instant::now() + Duration::from_secs(5);
+        while process.pid().is_some() {
+            ensure!(Instant::now() < end, "Crash fixture did not exit");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let recovered = process.spawn_at(long_lived_fixture(), &log)?;
+        assert_eq!(process.pid(), Some(recovered));
+        process.stop()
+    }
+
+    const PARENT_FIXTURE_DIR: &str = "AGENTBRIDGE_TEST_MANAGED_PARENT_DIR";
+    const PARENT_FIXTURE_PIPE: &str = "AGENTBRIDGE_TEST_MANAGED_PARENT_PIPE";
+
+    #[tokio::test]
+    async fn managed_process_pipe_fixture() -> Result<()> {
+        if env::var_os(PARENT_FIXTURE_PIPE).is_some() {
+            crate::lifecycle::parent_closed().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_process_parent_fixture() -> Result<()> {
+        let Some(directory) = env::var_os(PARENT_FIXTURE_DIR).map(PathBuf::from) else {
+            return Ok(());
+        };
+        let _lock = crate::lifecycle::try_lock(&directory.join("owner.lock"))?
+            .context("Acquire fixture lock")?;
+        let (mut process, command) = if env::var_os(PARENT_FIXTURE_PIPE).is_some() {
+            let mut command = Command::new(env::current_exe()?);
+            command.args([
+                "--exact",
+                "control_center::tests::managed_process_pipe_fixture",
+            ]);
+            (ManagedProcess::gateway_agent(), command)
+        } else {
+            (ManagedProcess::empty(), long_lived_fixture())
+        };
+        let pid = process.spawn_at(command, &directory.join("fixture.log"))?;
+        fs::write(directory.join("pid"), pid.to_string())?;
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        Ok(())
+    }
+
+    #[test]
+    fn killing_parent_terminates_managed_child_and_releases_ownership() -> Result<()> {
+        verify_parent_crash(false)
+    }
+
+    #[test]
+    fn gateway_agent_observes_parent_crash_over_the_pipe() -> Result<()> {
+        verify_parent_crash(true)
+    }
+
+    fn verify_parent_crash(use_pipe: bool) -> Result<()> {
+        use windows::Win32::{
+            Foundation::{CloseHandle, WAIT_OBJECT_0},
+            System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+        };
+        let directory = tempfile::tempdir()?;
+        let mut command = Command::new(env::current_exe()?);
+        command
+            .args([
+                "--exact",
+                "control_center::tests::managed_process_parent_fixture",
+            ])
+            .env(PARENT_FIXTURE_DIR, directory.path())
+            .env_remove(PARENT_FIXTURE_PIPE)
+            .stdout(Stdio::null());
+        if use_pipe {
+            command.env(PARENT_FIXTURE_PIPE, "1");
+        }
+        let mut parent = command.spawn()?;
+        let observed = (|| -> Result<_> {
+            let end = Instant::now() + Duration::from_secs(5);
+            let pid = loop {
+                if let Ok(pid) = fs::read_to_string(directory.path().join("pid"))
+                    && let Ok(pid) = pid.parse()
+                {
+                    break pid;
+                }
+                ensure!(
+                    Instant::now() < end,
+                    "Managed parent fixture failed to start"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid)? };
+            Ok(handle)
+        })();
+        let lock = directory.path().join("owner.lock");
+        let owned_before_crash = crate::lifecycle::try_lock(&lock);
+        let stopped = parent.kill().and_then(|()| parent.wait());
+        let handle = observed?;
+        let wait = unsafe { WaitForSingleObject(handle, 5_000) };
+        unsafe { CloseHandle(handle)? };
+        stopped?;
+        assert!(owned_before_crash?.is_none());
+        assert_eq!(wait, WAIT_OBJECT_0);
+        assert!(crate::lifecycle::try_lock(&lock)?.is_some());
+        Ok(())
+    }
 
     #[test]
     fn fixed_drive_cache_changes_only_on_explicit_refresh() -> Result<()> {

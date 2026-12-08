@@ -1,15 +1,26 @@
-use std::{collections::BTreeSet, env, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    env,
+    fs::File,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
 use rmcp::model::{CallToolRequestParams, CallToolResponse, Tool};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::{net::TcpStream, task::JoinSet, time};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async_with_config,
     tungstenite::{
-        Message, client::IntoClientRequest, http::header::AUTHORIZATION, protocol::WebSocketConfig,
+        Error as WebSocketError, Message,
+        client::IntoClientRequest,
+        http::{HeaderValue, header::AUTHORIZATION},
+        protocol::WebSocketConfig,
     },
 };
 use url::{Host, Url};
@@ -57,10 +68,27 @@ impl Config {
 }
 
 pub async fn run(
+    agent: Agent,
+    external: Arc<external::Host>,
+    config: Config,
+    override_url: Option<String>,
+) -> Result<()> {
+    run_at(
+        agent,
+        external,
+        config,
+        override_url,
+        crate::control_center::rust_data().join("agent-locks"),
+    )
+    .await
+}
+
+async fn run_at(
     mut agent: Agent,
     external: Arc<external::Host>,
     config: Config,
     override_url: Option<String>,
+    locks: PathBuf,
 ) -> Result<()> {
     let token_variable = env::var("AgentSecurity__TokenEnvironmentVariable")
         .ok()
@@ -102,12 +130,10 @@ pub async fn run(
         "Invalid display name"
     );
 
-    let explicit_token = env::var(&token_variable)
+    let using_pairing = profile.is_some();
+    let token = env::var(&token_variable)
         .ok()
-        .filter(|token| !token.trim().is_empty());
-    let using_pairing = explicit_token.is_none() && profile.is_some();
-    let token = explicit_token
-        .or_else(|| profile.as_ref().map(|profile| profile.device_token.clone()))
+        .filter(|token| !token.trim().is_empty())
         .map(zeroize::Zeroizing::new);
     let loopback = match url.host() {
         Some(Host::Ipv4(ip)) => ip.is_loopback(),
@@ -131,9 +157,13 @@ pub async fn run(
     let auth_required = env::var("AgentSecurity__AuthenticationEnabled")
         .is_ok_and(|value| value.eq_ignore_ascii_case("true"));
     if auth_required || !loopback {
-        ensure!(token.is_some(), "Set a device token using {token_variable}");
+        ensure!(
+            using_pairing || token.is_some(),
+            "Set a device token using {token_variable}"
+        );
     }
 
+    let profile_url = url.clone();
     url.set_scheme(protocol)
         .map_err(|_| anyhow::anyhow!("Invalid Gateway protocol"))?;
     let base = url.path().trim_end_matches('/');
@@ -143,23 +173,50 @@ pub async fn run(
         .append_pair("displayName", &name)
         .append_pair("platform", "windows");
 
-    let authorization = token
-        .map(|token| -> Result<_> {
-            let mut header = zeroize::Zeroizing::new(format!("Bearer {}", &*token))
-                .parse::<tokio_tungstenite::tungstenite::http::HeaderValue>()
-                .map_err(|_| anyhow::anyhow!("Device token cannot be sent in an HTTP header"))?;
-            header.set_sensitive(true);
-            Ok(header)
-        })
-        .transpose()?;
+    let setup_workspace = profile
+        .as_ref()
+        .and_then(|profile| profile.setup_workspace.clone());
+    let mut authorization = if let Some(profile) = profile {
+        Some(authorization_header(&profile.device_token)?)
+    } else {
+        token
+            .map(|token| authorization_header(&token))
+            .transpose()?
+    };
 
+    let sample = if let Some(path) = setup_workspace {
+        let mut sample = Agent::new(crate::files::Workspaces::new(Vec::new())?, false);
+        if sample.use_setup_workspace(path).is_err() {
+            eprintln!("The setup sample folder is unavailable.");
+        }
+        agent.desktop = true;
+        crate::desktop::enable_physical_coordinates();
+        Some(Arc::new(sample))
+    } else {
+        None
+    };
     if using_pairing {
         agent.enable_fixed_drives(drive_cache_path());
     }
+    let _device_lock = if crate::shared::device_id_valid(&device) && authorization.is_some() {
+        lock_shared_device(&locks, &device)?
+    } else {
+        let endpoint = &url[..url::Position::AfterPath];
+        let key = Sha256::digest(format!("{endpoint}\0{device}").as_bytes());
+        lock_device(&locks, &format!("gateway-{key:x}"))?
+    };
     let agent = Arc::new(agent);
-
-    let mut delay = Duration::from_secs(1);
-    let shutdown = tokio::signal::ctrl_c();
+    let allowlist = &config.external_tool_allowlist;
+    let mut backoff =
+        crate::lifecycle::Backoff::new(Duration::from_secs(1), Duration::from_secs(30));
+    let mut cooldown =
+        crate::lifecycle::Backoff::new(Duration::from_secs(120), Duration::from_secs(300));
+    let shutdown = async {
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            result = crate::lifecycle::parent_closed() => result,
+        }
+    };
     tokio::pin!(shutdown);
     loop {
         let start = time::Instant::now();
@@ -185,28 +242,99 @@ pub async fn run(
                 socket,
                 agent.clone(),
                 external.clone(),
-                &config.external_tool_allowlist,
+                allowlist,
+                sample.clone(),
                 &device,
             )
             .await
         };
-        tokio::select! {
+        let result = tokio::select! {
             result = &mut shutdown => return result.context("Waiting for shutdown"),
-            result = connection => {
-                if let Err(error) = result {
-                    eprintln!("{error}. Retrying in {} s.", delay.as_secs());
-                }
-            }
+            result = connection => result,
+        };
+        if start.elapsed() >= Duration::from_secs(60) {
+            backoff.reset();
+            cooldown.reset();
         }
-        if start.elapsed() >= Duration::from_secs(30) {
-            delay = Duration::from_secs(1);
+        let disposition = result.as_ref().err().map_or(Retry::Transient, |error| {
+            retry_disposition(error, using_pairing)
+        });
+        let delay = match disposition {
+            Retry::Terminal => {
+                return result.context("Gateway rejected the configured agent credentials");
+            }
+            Retry::Cooldown | Retry::ReloadPairing => cooldown.failure(),
+            Retry::IngressOffline | Retry::Transient => backoff.failure(),
+        };
+        if let Err(error) = result {
+            let reason = match disposition {
+                Retry::IngressOffline => "ingress offline (ERR_NGROK_3200)",
+                Retry::Cooldown => "unexpected route/protocol or rate limit",
+                Retry::ReloadPairing => "credentials rejected; reloading pairing",
+                _ => "connection interrupted",
+            };
+            eprintln!("{error:#}. {reason}. Retrying in {} ms.", delay.as_millis());
         }
         tokio::select! {
             result = &mut shutdown => return result.context("Waiting for shutdown"),
             () = time::sleep(delay) => {}
         }
-        delay = (delay * 2).min(Duration::from_secs(30));
+        if disposition == Retry::ReloadPairing {
+            let profile = Profile::load()?
+                .filter(|profile| profile.device_id == device && profile.matches(&profile_url))
+                .context("Shared pairing changed. Restart the agent with the new device profile")?;
+            authorization = Some(authorization_header(&profile.device_token)?);
+        }
     }
+}
+
+fn authorization_header(token: &str) -> Result<HeaderValue> {
+    let mut header = zeroize::Zeroizing::new(format!("Bearer {token}"))
+        .parse::<HeaderValue>()
+        .map_err(|_| anyhow::anyhow!("Device token cannot be sent in an HTTP header"))?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Retry {
+    Transient,
+    IngressOffline,
+    Cooldown,
+    ReloadPairing,
+    Terminal,
+}
+
+fn retry_disposition(error: &anyhow::Error, paired: bool) -> Retry {
+    let Some(WebSocketError::Http(response)) = error.downcast_ref::<WebSocketError>() else {
+        return Retry::Transient;
+    };
+    match response.status().as_u16() {
+        401 | 403 if paired => Retry::ReloadPairing,
+        401 | 403 => Retry::Terminal,
+        404 if response
+            .headers()
+            .get("ngrok-error-code")
+            .is_some_and(|code| code == "ERR_NGROK_3200") =>
+        {
+            Retry::IngressOffline
+        }
+        404 | 405 | 426 | 429 => Retry::Cooldown,
+        _ => Retry::Transient,
+    }
+}
+
+fn lock_shared_device(directory: &Path, device: &str) -> Result<File> {
+    ensure!(
+        crate::shared::device_id_valid(device),
+        "Invalid Shared device ID"
+    );
+    lock_device(directory, device)
+}
+
+fn lock_device(directory: &Path, key: &str) -> Result<File> {
+    crate::lifecycle::try_lock(&directory.join(format!("{key}.lock")))?
+        .context("A Windows Agent for this device is already running")
 }
 
 async fn session(
@@ -214,6 +342,7 @@ async fn session(
     agent: Arc<Agent>,
     external: Arc<external::Host>,
     allowlist: &BTreeSet<String>,
+    sample: Option<Arc<Agent>>,
     device: &str,
 ) -> Result<()> {
     send(&mut socket, &json!({"protocol":"json","version":1})).await?;
@@ -228,20 +357,33 @@ async fn session(
     })
     .await
     .context("SignalR handshake timed out")??;
-    ensure!(
-        handshake.is_object() && handshake.get("error").is_none(),
-        "SignalR handshake rejected"
-    );
+    if let Some(reason) = handshake["error"].as_str() {
+        if reason == crate::shared_agents::DUPLICATE_SESSION {
+            bail!("Gateway still has an active agent session");
+        }
+        bail!("SignalR handshake rejected by Gateway");
+    }
+    ensure!(handshake.is_object(), "SignalR handshake rejected");
     eprintln!("Connected to Gateway as {device}.");
 
     let mut ping = time::interval(Duration::from_secs(12));
+    ping.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let supports_external = handshake["agentBridgeExternalCatalog"] == 1 && !allowlist.is_empty();
     let mut refresh = time::interval(Duration::from_secs(45));
+    refresh.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut discovery = JoinSet::new();
     let mut published = Vec::<Tool>::new();
     let mut available = BTreeSet::new();
     let mut last_received = time::Instant::now();
     let mut jobs = JoinSet::<Value>::new();
+    let permission_path = crate::setup::access_path();
+    let full = || {
+        sample.is_none()
+            || crate::setup::full_access_device(&permission_path).as_deref() == Some(device)
+    };
+    let mut was_full = full();
+    let mut check_access = time::interval(Duration::from_secs(2));
+    check_access.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     loop {
         while let Some(message) = frame(&mut buffer)? {
             match message["type"].as_u64() {
@@ -262,6 +404,10 @@ async fn session(
                             ToolError::new("COMMAND_CAPACITY_EXCEEDED", "Agent is busy"),
                         );
                         send_result(&mut socket, result).await?;
+                    } else if let Some(sample) = sample.as_ref().filter(|_| !full()) {
+                        let sample = sample.clone();
+                        let device = device.to_owned();
+                        jobs.spawn(execute_sample(sample, device, command));
                     } else {
                         if command["commandType"] == SHARED_COMMAND {
                             if command["toolName"]
@@ -284,7 +430,7 @@ async fn session(
                             }
                         } else {
                             let agent = agent.clone();
-                            jobs.spawn(async move { execute(agent, command).await });
+                            jobs.spawn(execute(agent, command));
                         }
                     }
                 }
@@ -305,14 +451,28 @@ async fn session(
             Some(job) = jobs.join_next() => {
                 send_result(&mut socket, job.context("Agent task stopped")?).await?;
             }
-            _ = refresh.tick(), if supports_external && discovery.is_empty() => {
+            _ = check_access.tick(), if sample.is_some() && supports_external => {
+                let allowed = full();
+                if allowed != was_full {
+                    was_full = allowed;
+                    if allowed {
+                        refresh.reset_immediately();
+                    } else {
+                        discovery.shutdown().await;
+                        available.clear();
+                        published.clear();
+                        send(&mut socket, &json!({"type":1,"target":"UpdateExternalCatalog","arguments":[[]]})).await?;
+                    }
+                }
+            }
+            _ = refresh.tick(), if supports_external && was_full && discovery.is_empty() => {
                 let external = external.clone();
                 let allowlist = allowlist.clone();
                 discovery.spawn(async move { external_tools(&external, &allowlist).await });
             }
             Some(catalog) = discovery.join_next() => {
                 let catalog = catalog.context("External tool discovery stopped")?;
-                if catalog != published {
+                if full() && catalog != published {
                     send(&mut socket, &json!({"type":1,"target":"UpdateExternalCatalog","arguments":[catalog]})).await?;
                     available = catalog.iter().map(|tool| tool.name.to_string()).collect();
                     published = catalog;
@@ -322,7 +482,10 @@ async fn session(
     }
 }
 
-async fn external_tools(external: &external::Host, allowlist: &BTreeSet<String>) -> Vec<Tool> {
+pub(super) async fn external_tools(
+    external: &external::Host,
+    allowlist: &BTreeSet<String>,
+) -> Vec<Tool> {
     let mut tools = Vec::new();
     let mut bytes = 2;
     for catalog in external.catalogs().await {
@@ -374,6 +537,25 @@ async fn execute_external(external: Arc<external::Host>, command: Value) -> Valu
         ),
         Err(error) => failure(id, ToolError::new("EXTERNAL_TOOL_FAILED", error.message)),
     }
+}
+
+async fn execute_sample(sample: Arc<Agent>, device: String, command: Value) -> Value {
+    use crate::setup;
+    let name = command["commandType"].as_str().unwrap_or_default();
+    if !setup::permits_sample(name, command["path"].as_str()) {
+        return failure(
+            command["commandId"].clone(),
+            ToolError::new(
+                "FORBIDDEN",
+                "Enable Full Access locally on the paired Windows device.",
+            ),
+        );
+    }
+    let result = execute(sample, command).await;
+    if result["success"] == true && result["data"]["content"] == setup::SAMPLE_CONTENT {
+        let _ = setup::record_smoke(&device);
+    }
+    result
 }
 
 async fn execute(agent: Arc<Agent>, command: Value) -> Value {
@@ -452,4 +634,263 @@ async fn send(socket: &mut Socket, value: &Value) -> Result<()> {
     .await
     .context("Sending SignalR message timed out")?
     .context("Sending SignalR message")
+}
+
+#[cfg(test)]
+#[path = "gateway_soak.rs"]
+mod soak;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn setup_agent_blocks_privileged_and_out_of_sample_commands_before_approval() -> Result<()>
+    {
+        let agent = Arc::new(Agent::new(crate::files::Workspaces::new(vec![])?, false));
+        for (command, path) in [
+            ("WriteFileCommand", "hello.txt"),
+            ("ReadFileCommand", "../hello.txt"),
+            ("PowerShellExecuteCommand", "hello.txt"),
+            (SHARED_COMMAND, "hello.txt"),
+        ] {
+            let request = json!({"commandId":"test","commandType":command,"path":path});
+            let result = execute_sample(agent.clone(), "unused".into(), request).await;
+            assert_eq!(result["error"]["code"], "FORBIDDEN");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn websocket_rejections_distinguish_configuration_from_recoverable_failures() -> Result<()>
+    {
+        use axum::{Router, http::StatusCode, routing::get};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("ws://{}", listener.local_addr()?);
+        let host = tokio::spawn(async move {
+            let app = Router::new()
+                .route(
+                    "/{status}",
+                    get(
+                        |axum::extract::Path(status): axum::extract::Path<u16>| async move {
+                            StatusCode::from_u16(status).unwrap()
+                        },
+                    ),
+                )
+                .route(
+                    "/offline",
+                    get(|| async {
+                        (
+                            StatusCode::NOT_FOUND,
+                            [("ngrok-error-code", "ERR_NGROK_3200")],
+                        )
+                    }),
+                );
+            axum::serve(listener, app).await
+        });
+        for (status, configured, paired) in [
+            (401, Retry::Terminal, Retry::ReloadPairing),
+            (403, Retry::Terminal, Retry::ReloadPairing),
+            (404, Retry::Cooldown, Retry::Cooldown),
+            (429, Retry::Cooldown, Retry::Cooldown),
+            (503, Retry::Transient, Retry::Transient),
+        ] {
+            let error = connect_async_with_config(format!("{base}/{status}"), None, true)
+                .await
+                .unwrap_err();
+            let error = anyhow::Error::new(error).context("Fixture rejected WebSocket");
+            assert_eq!(retry_disposition(&error, false), configured);
+            assert_eq!(retry_disposition(&error, true), paired);
+        }
+        let error = connect_async_with_config(format!("{base}/offline"), None, true)
+            .await
+            .unwrap_err();
+        let error = anyhow::Error::new(error);
+        for paired in [false, true] {
+            assert_eq!(retry_disposition(&error, paired), Retry::IngressOffline);
+        }
+        host.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn only_one_agent_holds_a_shared_device_lock() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let id = format!("device-{}", "a".repeat(32));
+        let other_id = format!("device-{}", "b".repeat(32));
+        let owner = lock_shared_device(directory.path(), &id)?;
+        assert!(lock_shared_device(directory.path(), &id).is_err());
+        let _other = lock_shared_device(directory.path(), &other_id)?;
+        drop(owner);
+        let _reconnected = lock_shared_device(directory.path(), &id)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn windows_agent_recovers_from_startup_ingress_404_and_serves_calls_after_reconnect()
+    -> Result<()> {
+        use crate::{
+            files::{WorkspaceConfig, Workspaces},
+            shared_agents::Agents,
+        };
+        use axum::{
+            Router,
+            extract::{State, ws::WebSocketUpgrade},
+            http::StatusCode,
+            response::IntoResponse,
+            routing::get,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let device = "fixture-windows";
+        let directory = tempfile::tempdir_in(env::current_dir()?)?;
+        std::fs::write(directory.path().join("one.txt"), b"fixture")?;
+        let desktop =
+            env::var_os("AGENTBRIDGE_TEST_DIRECT_DESKTOP").is_some_and(|value| value == "1");
+        let agent = Agent::new(
+            Workspaces::new(vec![WorkspaceConfig {
+                alias: "fixture".into(),
+                path: directory.path().to_owned(),
+                writable: false,
+                description: None,
+            }])?,
+            desktop,
+        );
+        let external = Arc::new(external::Host::with_root(
+            &external::Config::default(),
+            &[],
+            directory.path(),
+        ));
+        let agents = Arc::new(Agents::default());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let fixture_attempts = attempts.clone();
+        let router = Router::new()
+            .route(
+                "/hubs/agent",
+                get(
+                    move |State(agents): State<Arc<Agents>>, ws: WebSocketUpgrade| {
+                        let attempts = fixture_attempts.clone();
+                        async move {
+                            if attempts.fetch_add(1, Ordering::Relaxed) < 2 {
+                                return (
+                                    StatusCode::NOT_FOUND,
+                                    [("ngrok-error-code", "ERR_NGROK_3200")],
+                                )
+                                    .into_response();
+                            }
+                            ws.on_upgrade(move |socket| async move {
+                                let _ = agents.run(socket, device.into(), || true).await;
+                            })
+                        }
+                    },
+                ),
+            )
+            .with_state(agents.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async { axum::serve(listener, router).await });
+        let lock_directory = tempfile::tempdir()?;
+        let client = tokio::spawn(run_at(
+            agent,
+            external,
+            Config {
+                device_id: Some(device.into()),
+                ..Config::default()
+            },
+            Some(url),
+            lock_directory.path().to_owned(),
+        ));
+        let result = time::timeout(Duration::from_secs(45), async {
+            while !agents.online(device) { time::sleep(Duration::from_millis(10)).await; }
+            assert_eq!(attempts.load(Ordering::Relaxed), 3);
+            let list = || json!({
+                "commandId":uuid::Uuid::new_v4().to_string(), "commandType":"ListDirectoryCommand",
+                "deviceId":device, "path":directory.path(),
+            });
+            let response = agents.invoke(device, list()).await?;
+            assert_eq!(response["success"], true, "{response}");
+            assert_eq!(response["data"]["totalFiles"], 1, "{response}");
+            for epoch in 0..3 {
+                agents.disconnect(device);
+                assert!(!agents.online(device));
+                while !agents.online(device) { time::sleep(Duration::from_millis(10)).await; }
+                assert_eq!(attempts.load(Ordering::Relaxed), 4 + epoch);
+                for _ in 0..5 {
+                    let response = agents.invoke(device, list()).await?;
+                    assert_eq!(response["success"], true, "{response}");
+                    assert_eq!(response["data"]["totalFiles"], 1, "{response}");
+                    if desktop {
+                        let response = agents.invoke(device, json!({
+                            "commandId":uuid::Uuid::new_v4().to_string(), "commandType":"ScreenScreenshotCommand",
+                            "deviceId":device, "maxWidth":160, "maxHeight":160,
+                        })).await?;
+                        assert_eq!(response["success"], true, "{:?}", response["error"]);
+                        assert!(response["data"]["width"].as_u64().is_some_and(|width| width > 0 && width <= 160));
+                    }
+                }
+            }
+            agents.disconnect(device);
+            Ok::<_, anyhow::Error>(())
+        }).await;
+        client.abort();
+        server.abort();
+        result?
+    }
+
+    #[tokio::test]
+    async fn native_provider_tools_keep_the_shared_allowlist_and_result_contract() -> Result<()> {
+        let profile: crate::Config = serde_json::from_str(include_str!(
+            "../scripts/installer/rust-shared-external.json"
+        ))?;
+        let config = external::Config {
+            enabled: crate::native_external::NAMES
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            ..Default::default()
+        };
+        let host = Arc::new(external::Host::new(&config, &[]));
+        let names = profile.gateway.external_tool_allowlist();
+        let catalog = external_tools(&host, names).await;
+        assert_eq!(catalog.len(), 35);
+        assert_eq!(
+            catalog
+                .iter()
+                .filter(|tool| tool.name.starts_with("github-mcp."))
+                .count(),
+            22
+        );
+        assert!(
+            !catalog
+                .iter()
+                .any(|tool| tool.name == "github-mcp.push_files")
+        );
+        assert!(
+            catalog
+                .iter()
+                .all(|tool| names.contains(tool.name.as_ref()))
+        );
+        assert_eq!(
+            external_tools(&host, &BTreeSet::from(["fetch-mcp.fetch".into()]))
+                .await
+                .len(),
+            1
+        );
+        let context = external_tools(&host, &BTreeSet::from(["context7.query-docs".into()])).await;
+        assert_eq!(context.len(), 1);
+        assert_eq!(context[0].name, "context7.query-docs");
+        assert!(
+            context[0].input_schema["properties"]
+                .get("version")
+                .is_some()
+        );
+        let result = execute_external(host, json!({"commandId":"test", "toolName":"sequential-thinking.sequentialthinking",
+            "arguments":{"thought":"Plan test","thoughtNumber":1,"totalThoughts":1,"nextThoughtNeeded":false}})).await;
+        assert_eq!(result["success"], true, "{result}");
+        assert_eq!(
+            result["data"]["structuredContent"]["thoughtHistoryLength"],
+            1
+        );
+        Ok(())
+    }
 }

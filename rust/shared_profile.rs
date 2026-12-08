@@ -2,7 +2,7 @@ use std::{
     fs,
     io::{self, Write},
     path::PathBuf,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -32,6 +32,17 @@ pub struct Profile {
     pub gateway_url: String,
     pub device_id: String,
     pub device_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[zeroize(skip)]
+    pub setup_workspace: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceCatalog {
+    pub online: bool,
+    pub built_in: Vec<String>,
+    pub external: Vec<String>,
 }
 
 fn profile_path() -> PathBuf {
@@ -108,6 +119,22 @@ impl Profile {
         Ok(status.online)
     }
 
+    pub async fn catalog(&self, client: &reqwest::Client, base: &Url) -> Result<DeviceCatalog> {
+        ensure!(
+            self.matches(base),
+            "Gateway does not match the paired address"
+        );
+        Ok(client
+            .get(self.endpoint("api/pairing/catalog")?)
+            .bearer_auth(&self.device_token)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    }
+
     fn endpoint(&self, path: &str) -> Result<Url> {
         let mut url = https_origin(&self.gateway_url)?.join(path)?;
         url.query_pairs_mut()
@@ -116,7 +143,7 @@ impl Profile {
     }
 }
 
-fn dpapi(data: Vec<u8>, encrypt: bool) -> Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn dpapi(data: Vec<u8>, encrypt: bool) -> Result<Zeroizing<Vec<u8>>> {
     let mut data = Zeroizing::new(data);
     let input = CRYPT_INTEGER_BLOB {
         cbData: data.len().try_into()?,
@@ -155,7 +182,13 @@ fn dpapi(data: Vec<u8>, encrypt: bool) -> Result<Zeroizing<Vec<u8>>> {
     }
 }
 
-pub async fn pair(endpoint: &str) -> Result<()> {
+pub struct PendingPair {
+    profile: Profile,
+    pub code: Zeroizing<String>,
+    expires: Instant,
+}
+
+pub async fn begin(endpoint: &str, setup_workspace: Option<PathBuf>) -> Result<PendingPair> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Started {
@@ -187,41 +220,72 @@ pub async fn pair(endpoint: &str) -> Result<()> {
         valid_hex(&started.code, 16),
         "Gateway returned an invalid pairing code"
     );
+    let profile = Profile {
+        gateway_url: base.origin().ascii_serialization(),
+        device_id: started.device_id,
+        device_token: device_token.to_string(),
+        setup_workspace,
+    };
+    profile.validate()?;
+    Ok(PendingPair {
+        profile,
+        code: Zeroizing::new(started.code),
+        expires: Instant::now() + Duration::from_secs(300),
+    })
+}
+
+impl PendingPair {
+    pub fn expired(&self) -> bool {
+        Instant::now() >= self.expires
+    }
+    pub async fn confirm(&self, confirmation: &str) -> Result<()> {
+        ensure!(
+            !self.expired(),
+            "The pairing code expired. Generate a fresh code."
+        );
+        ensure!(
+            !profile_path().exists(),
+            "This Windows user already has a pairing profile"
+        );
+        ensure!(
+            valid_hex(confirmation.trim(), 16),
+            "Expected the 16-character confirmation code"
+        );
+        let profile = &self.profile;
+        let base = https_origin(&profile.gateway_url)?;
+        let client = crate::compat::http_client(&base)?;
+        client
+            .post(base.join("api/pairing/confirm")?)
+            .json(&json!({"deviceId":profile.device_id,"code":&*self.code,
+            "confirmationCode":confirmation.trim(),"deviceToken":profile.device_token}))
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await?
+            .error_for_status()?;
+        if let Err(error) = profile.save() {
+            let _ = client
+                .delete(profile.endpoint("api/pairing/self")?)
+                .bearer_auth(&profile.device_token)
+                .timeout(Duration::from_secs(8))
+                .send()
+                .await;
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+pub async fn pair(endpoint: &str) -> Result<()> {
+    let pending = begin(endpoint, None).await?;
     println!(
         "Ask AgentBridge Shared in ChatGPT to pair this computer with code {}.",
-        started.code
+        *pending.code
     );
     print!("Enter the confirmation code returned by ChatGPT: ");
     io::stdout().flush()?;
     let mut confirmation = Zeroizing::new(String::new());
     io::stdin().read_line(&mut confirmation)?;
-    ensure!(
-        valid_hex(confirmation.trim(), 16),
-        "Expected the 16-character confirmation code"
-    );
-    let profile = Profile {
-        gateway_url: base.origin().ascii_serialization(),
-        device_id: started.device_id,
-        device_token: device_token.to_string(),
-    };
-    profile.validate()?;
-    client
-        .post(base.join("api/pairing/confirm")?)
-        .json(&json!({"deviceId":profile.device_id,"code":started.code,
-            "confirmationCode":confirmation.trim(),"deviceToken":profile.device_token}))
-        .timeout(Duration::from_secs(8))
-        .send()
-        .await?
-        .error_for_status()?;
-    if let Err(error) = profile.save() {
-        let _ = client
-            .delete(profile.endpoint("api/pairing/self")?)
-            .bearer_auth(&profile.device_token)
-            .timeout(Duration::from_secs(8))
-            .send()
-            .await;
-        return Err(error);
-    }
+    pending.confirm(&confirmation).await?;
     println!("Pairing saved. Start the AgentBridge Rust Windows Agent.");
     Ok(())
 }

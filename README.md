@@ -18,6 +18,8 @@ A Windows-first MCP bridge that lets AI agents inspect, control, and automate a 
 
 [Download the Windows x64 installer](https://github.com/thanhdiner/Agent-Bridge/releases/latest/download/AgentBridge-Rust-Setup-win-x64.exe) or see [the Rust edition guide](README-Rust.md).
 
+[Hướng dẫn cài đặt tiếng Việt](landing/huong-dan.html) · [Thiết lập Auth0](docs/AUTH0-SETUP-VI.md).
+
 ## Why AgentBridge exists
 
 Browser automation is not enough when an agent must work with Notepad, terminals, media players, desktop IDEs, native dialogs, or applications that expose incomplete accessibility data.

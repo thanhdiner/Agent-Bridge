@@ -1,0 +1,110 @@
+{
+  "baseline": 527.6388000000001,
+  "blocked": [
+    "3228.2"
+  ],
+  "imageLcp": false,
+  "nodes": [
+    {
+      "dependencies": [],
+      "dependents": [
+        "3228.2",
+        "30028.286658462360",
+        "30028.286658968811"
+      ],
+      "id": "F82ACD17BC61F7B815822B7D07BE3760",
+      "startMicros": 286658225729,
+      "work": {
+        "fromDisk": false,
+        "host": "insight.agentbridge.test",
+        "kind": "request",
+        "networkEnd": 286658414.656,
+        "networkStart": 286658226.56799996,
+        "nonNetwork": false,
+        "origin": "http://insight.agentbridge.test:3433",
+        "priority": "VeryHigh",
+        "protocol": "http/1.1",
+        "rawId": "F82ACD17BC61F7B815822B7D07BE3760",
+        "redirectDestination": false,
+        "redirects": [],
+        "resourceSize": 724,
+        "scheme": "http",
+        "transferSize": 841
+      }
+    },
+    {
+      "dependencies": [
+        "F82ACD17BC61F7B815822B7D07BE3760"
+      ],
+      "dependents": [],
+      "id": "3228.2",
+      "startMicros": 286658442651,
+      "work": {
+        "fromDisk": false,
+        "host": "script.agentbridge-fixture.test",
+        "kind": "request",
+        "networkEnd": 286658962.283,
+        "networkStart": 286658444.843,
+        "nonNetwork": false,
+        "origin": "http://script.agentbridge-fixture.test:3433",
+        "priority": "VeryHigh",
+        "protocol": "http/1.1",
+        "rawId": "3228.2",
+        "redirectDestination": false,
+        "redirects": [],
+        "resourceSize": 196072,
+        "scheme": "http",
+        "transferSize": 196233
+      }
+    },
+    {
+      "dependencies": [
+        "F82ACD17BC61F7B815822B7D07BE3760"
+      ],
+      "dependents": [],
+      "id": "30028.286658462360",
+      "startMicros": 286658462360,
+      "work": {
+        "durationMicros": 4022,
+        "kind": "cpu",
+        "layout": false
+      }
+    },
+    {
+      "dependencies": [
+        "F82ACD17BC61F7B815822B7D07BE3760"
+      ],
+      "dependents": [],
+      "id": "30028.286658968811",
+      "startMicros": 286658968811,
+      "work": {
+        "durationMicros": 32189,
+        "kind": "cpu",
+        "layout": true
+      }
+    }
+  ],
+  "options": {
+    "additionalRttByOrigin": {
+      "__SUMMARY__": 0,
+      "http://insight.agentbridge.test:3433": 0.09435,
+      "http://script.agentbridge-fixture.test:3433": 0
+    },
+    "cpuSlowdownMultiplier": 1,
+    "layoutTaskMultiplier": 1,
+    "maximumConcurrentRequests": 10,
+    "rtt": 0.12255,
+    "serverResponseTimeByOrigin": {
+      "__SUMMARY__": 185.0171,
+      "http://insight.agentbridge.test:3433": 184.1571,
+      "http://script.agentbridge-fixture.test:3433": 325.55145
+    },
+    "throughput": 8485636.32620681
+  },
+  "root": "F82ACD17BC61F7B815822B7D07BE3760",
+  "savings": {
+    "FCP": 307,
+    "LCP": 307
+  },
+  "capture": "Positive insight fixture, Chrome 158, Chrome DevTools MCP 1.14.0"
+}
