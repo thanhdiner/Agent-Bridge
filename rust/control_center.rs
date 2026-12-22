@@ -27,7 +27,7 @@ use crate::{
     compat, external,
     files::{WorkspaceConfig, Workspaces},
     lifecycle::{BoundedLog, RestartPolicy},
-    shared_profile::Profile,
+    shared_profile::{PairedAccount, Profile},
 };
 
 pub const DEFAULT_GATEWAY: &str = "http://127.0.0.1:5227";
@@ -38,6 +38,8 @@ pub struct Overview {
     pub online: bool,
     pub shared: bool,
     pub devices: Vec<Device>,
+    pub online_devices: usize,
+    pub paired_account: Option<PairedAccount>,
     pub preferred: Option<String>,
     pub tunnel: Option<String>,
     pub activation: String,
@@ -91,13 +93,20 @@ pub async fn overview(endpoint: &str) -> Result<Overview> {
             .is_some_and(|url| url.path() == "/mcp")
     {
         let profile = Profile::load()?.filter(|profile| profile.matches(&base));
-        let activation = match &profile {
-            Some(profile) => match profile.online(&client, &base).await {
-                Ok(true) => "Windows Agent đã kết nối Shared",
-                Ok(false) => "Máy đã ghép. Hãy chạy Windows Agent Rust.",
-                Err(_) => "Gateway không xác nhận được liên kết của máy này.",
+        let (activation, online_devices, paired_account) = match &profile {
+            Some(profile) => match profile.status(&client, &base).await {
+                Ok(status) => (
+                    if status.online {
+                        "Windows Agent đã kết nối Shared"
+                    } else {
+                        "Máy đã ghép. Hãy chạy Windows Agent Rust."
+                    },
+                    usize::from(status.online),
+                    status.account,
+                ),
+                Err(_) => ("Gateway không xác nhận được liên kết của máy này.", 0, None),
             },
-            None => "Máy chưa ghép. Dùng lệnh agentbridge pair.",
+            None => ("Máy chưa ghép. Chọn Ghép máy để tạo mã.", 0, None),
         };
         let devices = profile.as_ref().map(|profile| Device {
             device_id: profile.device_id.clone(),
@@ -107,6 +116,8 @@ pub async fn overview(endpoint: &str) -> Result<Overview> {
             online: true,
             shared: true,
             devices: devices.into_iter().collect(),
+            online_devices,
+            paired_account,
             preferred: profile.as_ref().map(|profile| profile.device_id.clone()),
             tunnel: Some(base.join("mcp")?.to_string()),
             activation: activation.into(),
@@ -140,6 +151,8 @@ pub async fn overview(endpoint: &str) -> Result<Overview> {
     Ok(Overview {
         online: true,
         shared: false,
+        online_devices: devices.devices.len(),
+        paired_account: None,
         devices: devices.devices,
         preferred: devices.preferred_device_id,
         tunnel,
@@ -209,6 +222,12 @@ pub fn legacy_data() -> PathBuf {
     data_path("AgentBridge")
 }
 pub fn rust_data() -> PathBuf {
+    #[cfg(debug_assertions)]
+    if let Some(dir) = std::env::var_os("AGENTBRIDGE_DEV_DATA_DIR")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir);
+    }
     data_path("AgentBridge-Rust")
 }
 
@@ -534,6 +553,7 @@ impl SupervisedProcess {
 }
 
 pub struct SharedHost {
+    image_tunnel: Option<ImageTunnel>,
     endpoint: url::Url,
     oauth_authority: url::Url,
     ngrok: PathBuf,
@@ -543,6 +563,60 @@ pub struct SharedHost {
     readiness_token: String,
     log_dir: PathBuf,
     setup: Option<crate::setup::HostSettings>,
+}
+
+struct ImageTunnel {
+    origin: String,
+    exe: PathBuf,
+    config: PathBuf,
+    child: SupervisedProcess,
+}
+
+impl ImageTunnel {
+    fn configured(root: &Path, endpoint: &url::Url) -> Option<Self> {
+        #[derive(Deserialize)]
+        struct OptIn {
+            gateway: String,
+            origin: String,
+        }
+        let opt: OptIn = serde_json::from_slice(&fs::read(root.join("gemini-images.json")).ok()?).ok()?;
+        let origin = crate::shared_auth::https_origin(&opt.origin).ok()?;
+        let exe = PathBuf::from(env::var_os("ProgramFiles(x86)")?).join("cloudflared/cloudflared.exe");
+        let config = root.join("gemini-images.yml");
+        if &crate::shared_auth::https_origin(&opt.gateway).ok()? != endpoint
+            || origin.path() != "/" || origin.domain().is_none() || origin.port().is_some()
+            || origin == *endpoint || !exe.is_file() || !config.is_file() {
+            return None;
+        }
+        let mut child = SupervisedProcess::new();
+        child.process.quiet = true;
+        Some(Self { origin: origin.to_string(), exe, config, child })
+    }
+
+    fn maintain(&mut self, log_dir: &Path) -> Result<()> {
+        if self.child.poll("Image tunnel")?.is_none() {
+            let mut cmd = Command::new(&self.exe);
+            cmd.args(["tunnel", "--config"]).arg(&self.config)
+                .args(["--loglevel", "fatal", "run"]);
+            self.child.start(cmd, &log_dir.join("image-tunnel.log"))?;
+        }
+        Ok(())
+    }
+}
+
+// Only the supervising GUI may talk to its own Release server's PIN panel.
+pub(crate) static PIN_SERVER_PID: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+fn pin_device(root: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(root.join("shared-pin-device.txt")).ok()?;
+    let id = raw.trim();
+    (crate::shared::device_id_valid(id)
+        && root
+            .join("SharedGateway")
+            .join(format!("{id}.desktop-only"))
+            .is_file())
+    .then(|| id.to_owned())
 }
 
 impl SharedHost {
@@ -587,6 +661,9 @@ impl SharedHost {
         let mut tunnel = SupervisedProcess::new();
         tunnel.process.quiet = setup.is_some();
         Ok(Self {
+            image_tunnel: if setup.is_none() && !cfg!(debug_assertions) {
+                ImageTunnel::configured(&rust_data(), &endpoint)
+            } else { None },
             endpoint,
             oauth_authority,
             ngrok: settings.ngrok_path,
@@ -631,16 +708,24 @@ impl SharedHost {
     ) -> Result<()> {
         let gateway = self.gateway.poll("Shared Gateway");
         if !matches!(gateway, Ok(Some(_))) {
+            PIN_SERVER_PID.store(0, std::sync::atomic::Ordering::Release);
+            if let Some(images) = &mut self.image_tunnel {
+                let _ = images.child.process.stop();
+            }
             self.tunnel.process.stop()?;
             gateway?;
             if !self.gateway.restart.ready(Instant::now()) {
                 return Ok(());
             }
             self.readiness_token = uuid::Uuid::new_v4().to_string();
-            return self.gateway.start(
+            self.gateway.start(
                 gateway_command(self)?,
                 &self.log_dir.join("shared-gateway.log"),
-            );
+            )?;
+            if let Some(child) = &self.gateway.process.running {
+                PIN_SERVER_PID.store(child.pid, std::sync::atomic::Ordering::Release);
+            }
+            return Ok(());
         }
         if !fs::read_to_string(&self.readiness_file)
             .is_ok_and(|token| token == self.readiness_token)
@@ -663,6 +748,10 @@ impl SharedHost {
                 &self.log_dir.join("shared-ngrok.log"),
             )?;
         }
+        if let Some(images) = &mut self.image_tunnel {
+            // An auxiliary image tunnel outage must not stop the primary gateway.
+            let _ = images.maintain(&self.log_dir);
+        }
         Ok(())
     }
 
@@ -670,6 +759,22 @@ impl SharedHost {
 
     fn gateway_command(&self) -> Result<Command> {
         let mut command = Command::new(env::current_exe()?);
+        if let Some(images) = &self.image_tunnel {
+            command.env("AGENTBRIDGE_GEMINI_SCREENSHOT_URLS", "1")
+                .env("AGENTBRIDGE_GEMINI_IMAGE_ORIGIN", &images.origin);
+        }
+        if !cfg!(debug_assertions) {
+            command
+                .env_remove("AGENTBRIDGE_PIN_DEVICE")
+                .env_remove("AGENTBRIDGE_PIN_GUI_PID");
+            if self.setup.is_none()
+                && let Some(id) = pin_device(&rust_data())
+            {
+                command
+                    .env("AGENTBRIDGE_PIN_DEVICE", id)
+                    .env("AGENTBRIDGE_PIN_GUI_PID", std::process::id().to_string());
+            }
+        }
         if self.setup.is_some() {
             command.env("AGENTBRIDGE_SETUP_READ_ONLY", "1");
         } else {
@@ -1229,6 +1334,23 @@ mod tests {
     use super::*;
     use std::io;
 
+    #[test]
+    fn supervised_pin_requires_opt_in_and_desktop_only() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let file = root.join("shared-pin-device.txt");
+        let id = "device-0123456789abcdef0123456789abcdef";
+        assert!(pin_device(root).is_none());
+        fs::write(&file, id)?;
+        assert!(pin_device(root).is_none());
+        fs::create_dir(root.join("SharedGateway"))?;
+        fs::write(root.join(format!("SharedGateway/{id}.desktop-only")), "")?;
+        assert_eq!(pin_device(root).as_deref(), Some(id));
+        fs::write(&file, "../other")?;
+        assert!(pin_device(root).is_none());
+        Ok(())
+    }
+
     const HANDOFF_FIXTURE: &str = "AGENTBRIDGE_TEST_HANDOFF_FIXTURE";
     const HANDOFF_ROOT: &str = "AGENTBRIDGE_TEST_HANDOFF_ROOT";
     const HANDOFF_ORIGIN: &str = "https://handoff.example.test/";
@@ -1357,6 +1479,7 @@ mod tests {
         let mut start_host = |origin: &url::Url| {
             starts += 1;
             Ok(SharedHost {
+                image_tunnel: None,
                 endpoint: origin.clone(),
                 oauth_authority: origin.clone(),
                 ngrok: PathBuf::new(),

@@ -61,16 +61,10 @@
                     </Grid.RowDefinitions>
 
                     <StackPanel Orientation="Horizontal">
-                        <Border Width="34"
-                                Height="34"
-                                CornerRadius="4"
-                                Background="{StaticResource AgentBridgeAccentBrush}">
-                            <ui:SymbolIcon Symbol="Shapes24"
-                                           FontSize="18"
-                                           Foreground="White"
-                                           HorizontalAlignment="Center"
-                                           VerticalAlignment="Center" />
-                        </Border>
+                        <Image Width="34"
+                               Height="34"
+                               Source="Assets/agentbridge-icon-512.png"
+                               Stretch="Uniform" />
                         <StackPanel Margin="10,0,0,0" VerticalAlignment="Center">
                             <TextBlock Text="AgentBridge"
                                        Foreground="{StaticResource AgentBridgeTextBrush}"
@@ -496,6 +490,11 @@
                                    Margin="0,0,10,8"
                                    AutomationProperties.AutomationId="ActivateDeviceButton"
                                    Click="ActivateDevice_Click" />
+                        <ui:Button x:Name="SharedGatewayButton"
+                                   Content="Connect to ChatGPT"
+                                   Appearance="Secondary"
+                                   Margin="0,0,10,8"
+                                   Click="SharedGateway_Click" />
                         <ui:Button x:Name="CheckUpdatesButton"
                                    Content="Check updates"
                                    Appearance="Transparent"

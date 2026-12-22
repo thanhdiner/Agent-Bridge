@@ -203,8 +203,10 @@ public sealed class McpShardToolVisibilityTests
         Assert.DoesNotContain(shardB, tool => tool.Name == "playwright.browser_navigate");
     }
 
-    [Fact]
-    public async Task ExternalToolCallRoutesToExternalMcpRouter()
+    [Theory]
+    [InlineData(ToolVisibilityStore.ConnectionA)]
+    [InlineData(McpShardRuntime.CombinedConnection)]
+    public async Task ExternalToolCallRoutesToExternalMcpRouter(string connection)
     {
         using var temp = new TempToolVisibilityConfig();
         var store = temp.CreateStore();
@@ -226,7 +228,7 @@ public sealed class McpShardToolVisibilityTests
 
         var result = await McpShardRuntime.CallToolAsync(
             new CallToolRequestParams { Name = "playwright.browser_navigate" },
-            ToolVisibilityStore.ConnectionA,
+            connection,
             store,
             router,
             (_, _) =>

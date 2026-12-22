@@ -1,24 +1,13 @@
-<h1 align="center">
-  <img src="docs/assets/agentbridge-banner.svg" alt="AgentBridge" width="100%">
-</h1>
+# AgentBridge
 
-<p align="center">
-  <a href="#quick-start"><img src="docs/assets/quick-start.svg" alt="Quick Start"></a>
-  <a href="#current-user-windows-package"><img src="docs/assets/build-installer.svg" alt="Build the Windows installer"></a>
-  <a href="#architecture"><img src="docs/assets/architecture.svg" alt="Architecture"></a>
-</p>
+[Build and run the native Windows edition](README-Rust.md).
+[Hướng dẫn Auth0 tiếng Việt cho người mới](docs/AUTH0-SETUP-VI.md).
 
 A Windows-first MCP bridge that lets AI agents inspect, control, and automate a real desktop through guarded filesystem, process, window, screen, UI Automation, clipboard, and PowerShell tools.
 
 > **Status:** active development. Tool schemas and configuration may still change.
 >
 > The repository is named AgentBridge, while the current .NET projects and namespaces still use the internal `LocalMcp.*` name.
-
-## AgentBridge Rust for Windows
-
-[Download the Windows x64 installer](https://github.com/thanhdiner/Agent-Bridge/releases/latest/download/AgentBridge-Rust-Setup-win-x64.exe) or see [the Rust edition guide](README-Rust.md).
-
-[Hướng dẫn cài đặt tiếng Việt](landing/huong-dan.html) · [Thiết lập Auth0](docs/AUTH0-SETUP-VI.md).
 
 ## Why AgentBridge exists
 
@@ -94,6 +83,37 @@ The verified development path is Windows. A macOS or Linux desktop agent is not 
 
 ## Quick Start
 
+### One shared Gateway for multiple ChatGPT accounts
+
+AgentBridge Desktop can connect directly to a shared .NET Gateway. An operator sets up one HTTPS hostname and one OAuth API. The Windows agent makes an outbound connection to that host.
+
+On the Gateway host, set these ASP.NET Core environment variables for the shared instance. The example values below are placeholders.
+
+| Variable | Example |
+|---|---|
+| `SharedGateway__Enabled` | `true` |
+| `SharedGateway__DeviceStorePath` | `C:\AgentBridgeData\devices.json` |
+| `Security__AuthenticationEnabled` | `true` |
+| `Security__PublicBaseUrl` | `https://bridge.example.com` |
+| `Security__OAuth__Authority` | `https://your-tenant.us.auth0.com/` |
+| `Security__OAuth__Audience` | Your Auth0 API Identifier |
+| `Security__OAuth__RequiredScopes__0` | `files:read` |
+| `Security__OAuth__RequiredScopes__1` | `files:write` |
+| `Security__OAuth__RequiredScopes__2` | `dev:execute` |
+
+Use one Gateway process with a persistent, access-controlled directory for the device store. The HTTPS reverse proxy must forward WebSocket traffic for `/hubs/agent` and preserve the `Authorization` header. Configure the app's MCP URL as `https://bridge.example.com/mcp` and use the OAuth API above, including `dev:execute` for pairing.
+
+To run the shared and standalone Gateway under one hostname, point the HTTPS ingress at the shared Gateway and set `SharedGateway__LegacyGatewayUrl` to the standalone Gateway's loopback URL, for example `http://127.0.0.1:5227`. The shared Gateway forwards the standalone MCP routes and their OAuth discovery metadata. The two gateways need distinct OAuth issuers for this configuration and standalone A/B must require OAuth. The shared endpoint continues serving `/mcp` and Windows-agent pairing on the public hostname.
+
+Set `-SharedGatewayUrl https://bridge.example.com` when packaging the Windows installer to prefill the address for everyone who installs it. For a Debug trial, set `AGENTBRIDGE_SHARED_GATEWAY_URL` before launching Desktop or enter the address in the pairing dialog.
+
+1. Connect the AgentBridge app in ChatGPT and complete OAuth sign-in.
+2. Open **Connect to ChatGPT** in AgentBridge Desktop and generate a pairing code.
+3. Ask the connected AgentBridge app in ChatGPT to pair the computer with that code. Enter the returned confirmation code in the Windows dialog.
+4. Leave AgentBridge Desktop running in the tray. It reconnects to the shared Gateway using its saved device credential.
+
+Use `device_list`, `device_set_default`, and `device_unpair` from ChatGPT to manage the devices on your account. Pairing authorizes a device in shared mode. The standalone Gateway uses its existing activation flow. Shared mode serves Windows tools that dispatch to the paired agent. Android, Gateway-hosted browser sessions, and external MCP providers are available in standalone mode.
+
 The shortest safe path is to build the solution, configure one dedicated directory, start the Gateway, then start the Windows Agent.
 
 ### 1. Clone and build
@@ -126,17 +146,18 @@ The default development profile listens on `http://localhost:5227`.
 
 ### ChatGPT custom connectors
 
-AgentBridge exposes tools through two MCP connection shards so each ChatGPT refresh receives a smaller `tools/list` response. Add both custom connectors in ChatGPT:
+The standalone Gateway offers separate MCP endpoints for the A and B assignments and one endpoint for their combined catalog. Use the corresponding public HTTPS address when connecting from ChatGPT.
 
 | Connector name | URL |
 |---|---|
 | AgentBridge A | `http://localhost:5227/mcp/a` |
 | AgentBridge B | `http://localhost:5227/mcp/b` |
+| AgentBridge A+B | `http://localhost:5227/mcp/all` |
 | AgentBridge Android A | `http://localhost:5227/mcp/android/a` |
 
 Use the Desktop app's **Tools** screen to assign enabled tools to Connection A, Connection B, or None. Each connection can expose up to 150 enabled tools; the combined total across both connections can be higher.
 
-The Android connector is intentionally isolated: `/mcp/android/a` exports only `android_*` tools, while `/mcp/a` and `/mcp/b` never export or execute Android tools. Android tools are not controlled by the desktop A/B assignment screen.
+The `/mcp/all` endpoint applies the standalone Gateway's auth policies and includes tools enabled in either A or B. Use `/mcp` on the shared Gateway to pair Windows devices. The separate Android endpoint `/mcp/android/a` serves `android_*` tools and has its own catalog.
 
 ### Chrome DevTools MCP for the current Chrome profile
 
@@ -163,7 +184,7 @@ Setup:
 4. Start the Gateway.
 5. When Chrome shows the remote debugging permission dialog, click **Allow**.
 
-After permission is allowed, AgentBridge keeps the same MCP session alive and reuses it for Chrome actions. It does not spawn `chrome-devtools-mcp` per tool call and does not reconnect per action. If the MCP process crashes or disconnects, AgentBridge restarts it on the next Chrome tool call; Chrome may ask for permission again.
+After permission is allowed, AgentBridge owns one persistent Chrome CDP connection shared by `chrome-devtools.*` and `chrome_target_*` tools. The Chrome DevTools MCP process connects through a private loopback relay instead of opening a second Chrome connection. Switching tools, canceling a request, or restarting that MCP process preserves the approved browser connection. AgentBridge does not spawn `chrome-devtools-mcp` per tool call or reconnect per action. Restarting Chrome or the Gateway, or losing the browser connection, can still require a new Allow because Chrome grants consent per connection.
 
 Health check:
 
@@ -229,8 +250,10 @@ Do not expose an ADB port directly to the public Internet. Wireless ADB should s
 Run the WPF control center:
 
 ```powershell
-dotnet run --project .\src\AgentBridge.Desktop -c Release
+.\run-desktop.bat
 ```
+
+The launcher builds the full solution before starting Desktop, keeping the Gateway, Windows Agent, and shared contracts in sync. Exit the running Desktop app from its system tray before rebuilding. Building only the Desktop project can leave its managed services on older binaries that do not support newly exposed tools.
 
 On startup, the Desktop app creates a stable machine identity, discovers or starts the local Gateway and Windows Agent, and probes their real health every three seconds. The **Overview** screen shows service state, process ownership, device ID, loopback endpoint, last check time, and log location. It also provides **Refresh**, **Open logs**, and **Restart services** actions.
 
@@ -244,9 +267,9 @@ The Desktop app also creates `%LOCALAPPDATA%\AgentBridge\device.json` and writes
 
 Closing the window hides AgentBridge to the system tray while managed services continue running. Choosing **Exit** stops only processes started by that Desktop session. Existing external Gateway or Agent processes are adopted for status reporting and never terminated.
 
-### Current-user Windows package
+### Current-user Windows installer
 
-Build a zip package that contains the Desktop app plus managed Gateway and Agent services:
+Build the installer for the Desktop app plus managed Gateway and Agent services:
 
 ```powershell
 .\scripts\build-installer.ps1
@@ -255,16 +278,18 @@ Build a zip package that contains the Desktop app plus managed Gateway and Agent
 The output is written to:
 
 ```text
-artifacts\installer\AgentBridge-win-x64-installer.zip
+artifacts\inno\AgentBridgeSetup-win-x64.exe
 ```
 
-After extracting the zip, run:
+Run the setup executable on the destination machine. For a ZIP distribution containing the installer scripts and published payload, extract it and run:
 
 ```powershell
 .\Install-AgentBridge.cmd
 ```
 
-The package installs for the current Windows user under %LOCALAPPDATA%\AgentBridge\App, creates Start Menu and Desktop shortcuts, and launches AgentBridge.Desktop.exe. Pass -NoDesktopShortcut or -NoLaunch to install.ps1 when those optional actions are not wanted.
+Both installers provision the ten external MCP providers for the current user. The first install needs internet access to download Node.js, uv, Python, MinGit, and the provider packages into `%LOCALAPPDATA%\AgentBridge\external-mcp`. Setup reuses packages already installed at the requested versions. Gateway uses the installed launchers and discovers their tools at startup. External filesystem tools start with `%LOCALAPPDATA%\AgentBridge\ExternalWorkspace`. The existing permission and tool assignment settings still control MCP exposure. Chrome DevTools still needs Chrome and may request permission to connect. Providers such as GitHub may need credentials for their calls.
+
+If provisioning is interrupted, rerun setup or run `install-external-mcp.ps1` from `%LOCALAPPDATA%\AgentBridge\App` and then restart Gateway. The ZIP installer supports `-NoDesktopShortcut` and `-NoLaunch`.
 
 > **Important:** with client authentication disabled, filesystem read and write policies can run in local development, but `dev:execute` is intentionally denied. Desktop control, screenshots, process control, application control, and PowerShell tools require authenticated access with the `dev:execute` scope.
 
@@ -417,6 +442,8 @@ A reliable desktop workflow usually follows this order:
 
 For long text entry, the practical path is often `clipboard_set` followed by a guarded `ui_hotkey` using `CTRL+V`.
 
+`ui_hotkey` and `ui_press_key` accept the Windows key (`WIN`, `WINDOWS`, or `META`) alone or in a shortcut, along with system shortcuts such as `CTRL+ESC`, `ALT+TAB`, and `ALT+F4`. These shortcuts may change the foreground window or close it; obtain the current window handle before the next action. The target must be foreground when the key events are sent.
+
 ## Security model
 
 AgentBridge exposes powerful local capabilities. Treat it as privileged automation infrastructure, not a harmless chat plugin.
@@ -448,6 +475,14 @@ The repository includes:
 - architecture tests for project dependency boundaries.
 
 Some tests interact with Windows APIs and therefore require Windows. A small number of explicitly gated tests open real interactive dialogs only when their environment flag is enabled.
+
+To call tool methods directly with real Windows executors, without starting a Gateway or using HTTP/SignalR:
+
+```powershell
+dotnet test .\tests\LocalMcp.IntegrationTests --filter FullyQualifiedName~DirectToolCallTests --logger "console;verbosity=detailed"
+```
+
+These tests exercise filesystem operations in disposable temporary roots, workspace resolution, authorization, process listing, and PowerShell execution/sessions. The test dispatcher sends commands straight to `CommandHandler` in the same process. To include real window listing and screenshot capture on an interactive Windows desktop, set `$env:AGENTBRIDGE_TEST_DIRECT_DESKTOP = "1"` before running the command.
 
 ## Troubleshooting
 

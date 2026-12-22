@@ -1,0 +1,35 @@
+<ui:FluentWindow x:Class="AgentBridge.Desktop.SharedGatewayWindow"
+                 xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                 xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                 xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+                 Title="Connect to ChatGPT"
+                 Width="500"
+                 SizeToContent="Height"
+                 ResizeMode="NoResize"
+                 ShowInTaskbar="False"
+                 WindowStartupLocation="CenterOwner"
+                 Background="{StaticResource AgentBridgeBackgroundBrush}">
+    <StackPanel>
+        <ui:TitleBar Title="Connect to ChatGPT" ShowMaximize="False" ShowMinimize="False" />
+        <StackPanel Margin="24,12,24,24">
+            <TextBlock Text="Shared Gateway address" Margin="0,0,0,6" />
+            <ui:TextBox x:Name="GatewayAddress" PlaceholderText="https://bridge.example.com" />
+            <ui:Button x:Name="StartButton" Content="Generate pairing code"
+                       Appearance="Primary" Margin="0,12,0,0" Click="Start_Click" />
+            <StackPanel x:Name="PairingSteps" Visibility="Collapsed">
+                <TextBlock Text="In ChatGPT, ask the connected AgentBridge app to pair this computer using the code below."
+                           TextWrapping="Wrap" Margin="0,16,0,6" />
+                <ui:TextBox x:Name="PairingCode" IsReadOnly="True" FontFamily="Consolas" FontSize="16" />
+                <TextBlock Text="Enter the confirmation code returned by your own ChatGPT account."
+                           TextWrapping="Wrap" Margin="0,12,0,6" />
+                <ui:TextBox x:Name="ConfirmationCode" MaxLength="16" FontFamily="Consolas" />
+                <ui:Button x:Name="ConfirmButton" Content="Confirm this computer"
+                           Appearance="Primary" Margin="0,12,0,0" Click="Confirm_Click" />
+            </StackPanel>
+            <TextBlock x:Name="StatusText" TextWrapping="Wrap" Margin="0,12,0,0"
+                       AutomationProperties.LiveSetting="Polite" />
+            <ui:Button x:Name="DisconnectButton" Content="Unpair this computer"
+                       Margin="0,12,0,0" Click="Disconnect_Click" Visibility="Collapsed" />
+        </StackPanel>
+    </StackPanel>
+</ui:FluentWindow>

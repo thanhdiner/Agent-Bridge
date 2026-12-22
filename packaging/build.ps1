@@ -8,6 +8,8 @@ param(
 
     [switch]$FrameworkDependent,
 
+    [string]$SharedGatewayUrl = $env:AGENTBRIDGE_SHARED_GATEWAY_URL,
+
     [string]$ToolPath
 )
 
@@ -59,6 +61,7 @@ $selfContained = -not $FrameworkDependent.IsPresent
     -Configuration $Configuration `
     -Runtime $Runtime `
     -SelfContained:$selfContained `
+    -SharedGatewayUrl $SharedGatewayUrl `
     -OutputRoot $payloadRoot
 
 if ($LASTEXITCODE -ne 0) {

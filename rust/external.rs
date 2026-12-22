@@ -1425,9 +1425,9 @@ mod tests {
         assert_eq!(eligible.len() - delegated.len(), 85);
         let core: BTreeSet<_> = crate::tools::TOOLS.iter().map(|tool| tool.name).collect();
         let built_in: BTreeSet<_> = crate::shared::built_in_tool_names().collect();
-        assert_eq!(crate::tools::TOOLS.len(), 84);
-        assert_eq!(core.len(), 84);
-        assert_eq!(built_in.len(), 94);
+        assert_eq!(crate::tools::TOOLS.len(), 90);
+        assert_eq!(core.len(), 90);
+        assert_eq!(built_in.len(), 100);
         assert_eq!(
             built_in.difference(&core).copied().collect::<BTreeSet<_>>(),
             BTreeSet::from([
@@ -1469,9 +1469,9 @@ mod tests {
             .into_iter()
             .chain(registered.keys().map(String::as_str))
             .collect();
-        assert_eq!(catalog.len(), 181);
+        assert_eq!(catalog.len(), 187);
         eprintln!(
-            "Shared inventory: 84 core + 5 gateway + 87 external = {} unique tools",
+            "Shared inventory: 90 core + 10 gateway + 87 external = {} unique tools",
             catalog.len()
         );
         for upstream in ["chrome-devtools", "playwright"] {

@@ -1,79 +1,542 @@
-@property --nav-cta-angle {
-  syntax: "<angle>";
-  inherits: false;
-  initial-value: 0deg;
+/* ==========================================================================
+   AgentBridge Cinematic Header (Wild Planet inspired style)
+   ========================================================================== */
+
+.site-header {
+  position: fixed;
+  inset: 0 0 auto;
+  z-index: 100;
+  width: 100%;
+  padding: 0;
+  border-bottom: 1px solid transparent;
+  background: transparent;
+  backdrop-filter: blur(0px);
+  -webkit-backdrop-filter: blur(0px);
+  transition: background-color 0.4s ease, backdrop-filter 0.4s ease, -webkit-backdrop-filter 0.4s ease, border-bottom-color 0.4s ease, box-shadow 0.4s ease;
 }
 
-/* AgentBridge premium header */
-.site-header { padding-top: 14px; border: 0; background: transparent; backdrop-filter: none; transition: padding .24s ease; }
-.site-header.scrolled { padding-top: 8px; background: transparent; }
-.header-ambient { position: absolute; inset: -40px 0 auto; height: 170px; z-index: -1; pointer-events: none; opacity: .56; filter: none; background: radial-gradient(circle at 22% 5%, rgba(119,104,168,.11), transparent 34%), radial-gradient(circle at 78% 0%, rgba(70,109,137,.09), transparent 32%); }
-.site-header.scrolled .header-ambient { opacity: .42; }
-.nav-shell { position: relative; }
-.brand { gap: 11px; font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; font-weight: 500; letter-spacing: 0; }
-.brand-copy { display: grid; gap: 2px; line-height: 1; }
-.brand-copy strong { color: #f2f4f8; font-size: 15px; font-weight: 650; letter-spacing: -.02em; }
-.brand-copy small { color: #858ea1; font-size: 9px; font-weight: 500; letter-spacing: .015em; }
-.nav-shell > .nav { grid-template-columns: auto 1fr auto; gap: 22px; min-height: 76px; padding: 0 14px; border: 1px solid rgba(255,255,255,.085); border-radius: 22px; background: linear-gradient(180deg, rgba(255,255,255,.045), rgba(255,255,255,.015)), rgba(13,16,22,.84); box-shadow: 0 18px 50px rgba(0,0,0,.32), inset 0 1px 0 rgba(255,255,255,.05); backdrop-filter: none; }
-.site-header.scrolled .nav-shell > .nav { min-height: 66px; background: rgba(11,14,19,.94); }
-.brand-mark-wrap { display: grid; place-items: center; }
-.nav-right { display: flex; align-items: center; justify-self: end; gap: 10px; }
-.nav-right > div { display: flex; align-items: center; gap: 7px; padding: 8px 11px; border-radius: 999px; color: #c8ccd7; font-size: 11px; font-weight: 700; }
-.brand-mark { display: grid; width: 46px; height: 31px; place-items: center; overflow: visible; border: 0; border-radius: 0; background: transparent; box-shadow: none; }
-.brand-mark .brand-symbol { position: static; width: 100%; height: 100%; max-width: none; object-fit: contain; transform: none; }
+/* Subtle cinematic dark gradient shadow from the top */
+.site-header::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 -35px 0;
+  background: linear-gradient(180deg, rgba(0, 0, 0, 0.75) 0%, rgba(0, 0, 0, 0.35) 55%, transparent 100%);
+  pointer-events: none;
+  z-index: -1;
+  transition: opacity 0.4s ease;
+}
 
-.nav-cta.button-primary {
-  position: relative;
-  min-height: 42px;
-  padding: 0 7px 0 15px;
-  gap: 12px;
-  border: 1px solid transparent;
-  border-radius: 12px;
-  color: #f3f4fb;
-  background:
-    linear-gradient(#202538, #202538) padding-box,
-    conic-gradient(from var(--nav-cta-angle), rgba(111,103,221,.28) 0 72%, rgba(150,136,255,.96) 79%, rgba(87,163,255,.92) 84%, rgba(111,103,221,.28) 91% 100%) border-box;
-  box-shadow: inset 0 1px 0 rgba(255,255,255,.045), 0 8px 22px rgba(0,0,0,.22), 0 0 0 1px rgba(102,95,214,.06);
-  font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
-  font-size: 13px;
-  font-weight: 650;
-  line-height: 1;
-  letter-spacing: -.015em;
-  animation: nav-cta-border 3.8s linear infinite;
+/* Scrolled state: frosted glass bar without any flicker */
+.site-header.scrolled {
+  background-color: rgba(8, 10, 15, 0.85) !important;
+  backdrop-filter: blur(20px) !important;
+  -webkit-backdrop-filter: blur(20px) !important;
+  border-bottom-color: rgba(255, 255, 255, 0.06) !important;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.3) !important;
 }
-.nav-cta.button-primary::before,
-.nav-cta.button-primary::after { display: none; }
-.nav-cta.button-primary > span { position: relative; z-index: 1; }
-@keyframes nav-cta-border { to { --nav-cta-angle: 360deg; } }
-.nav-cta.button-primary:hover {
-  color: #fff;
-  background:
-    linear-gradient(#252b42, #252b42) padding-box,
-    conic-gradient(from var(--nav-cta-angle), rgba(111,103,221,.34) 0 70%, rgba(158,145,255,1) 78%, rgba(91,171,255,.96) 84%, rgba(111,103,221,.34) 92% 100%) border-box;
-  box-shadow: inset 0 1px 0 rgba(255,255,255,.06), 0 11px 26px rgba(0,0,0,.26), 0 0 0 1px rgba(102,95,214,.1);
-  transform: none;
-  animation-duration: 2.8s;
+
+.site-header.scrolled::before {
+  opacity: 0.3;
 }
-.nav-cta.button-primary:active { transform: scale(.985); }
-.nav-arrow {
+
+/* Main inner grid: Left | Center | Right */
+.header-inner {
   display: grid;
-  width: 28px;
-  height: 28px;
-  place-items: center;
-  border: 1px solid rgba(255,255,255,.11);
-  border-radius: 9px;
-  color: #fff;
-  background: #665fd6;
-  box-shadow: inset 0 1px 0 rgba(255,255,255,.1), 0 5px 12px rgba(55,48,145,.22);
-  font-size: 15px;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  height: 72px;
+  padding: 0 44px;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+/* --------------------------------------------------------------------------
+   Left Section: Hamburger icon + WHERE TO WATCH / MENU
+   -------------------------------------------------------------------------- */
+.header-left {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+}
+
+.header-menu-toggle {
+  display: inline-flex !important;
+  align-items: center;
+  gap: 12px;
+  background: transparent !important;
+  border: none !important;
+  padding: 8px 0;
+  color: rgba(255, 255, 255, 0.85);
+  cursor: pointer;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  transition: color 0.2s ease, opacity 0.2s ease;
+  user-select: none;
+}
+
+.header-menu-toggle:hover {
+  color: #ffffff;
+}
+
+.hamburger-icon {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  width: 18px;
+  height: 11px;
+}
+
+.hamburger-icon span {
+  display: block;
+  width: 100%;
+  height: 1.5px;
+  background-color: currentColor;
+  border-radius: 1px;
+  transition: background-color 0.2s ease;
+}
+
+.menu-text {
   line-height: 1;
-  transition: transform .18s ease, background .18s ease, box-shadow .18s ease;
+  transform: translateY(0.5px);
 }
-.nav-cta.button-primary:hover .nav-arrow {
-  background: #726ae2;
-  box-shadow: inset 0 1px 0 rgba(255,255,255,.12), 0 6px 14px rgba(55,48,145,.28);
-  transform: translateX(2px);
+
+/* --------------------------------------------------------------------------
+   Center Section: AgentBridge Brand Logo
+   -------------------------------------------------------------------------- */
+.header-center {
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
+
+.brand-cinematic {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  text-decoration: none;
+  user-select: none;
+  transition: opacity 0.2s ease, transform 0.2s ease;
+}
+
+.brand-cinematic:hover {
+  opacity: 0.92;
+  transform: translateY(-0.5px);
+}
+
+.brand-symbol {
+  width: 36px;
+  height: 24px;
+  object-fit: contain;
+  display: block;
+}
+
+.brand-title {
+  color: #f4f6fb;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  line-height: 1;
+  white-space: nowrap;
+  transition: color 0.2s ease, opacity 0.2s ease;
+}
+
+.brand-cinematic:hover .brand-title {
+  color: #ffffff;
+}
+
+/* --------------------------------------------------------------------------
+   Right Section: Social media icons (Facebook, YouTube, Twitter/X, Instagram)
+   -------------------------------------------------------------------------- */
+.header-right {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+.header-socials {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+}
+
+.social-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: rgba(255, 255, 255, 0.82);
+  transition: color 0.2s ease, transform 0.2s ease;
+  text-decoration: none;
+  line-height: 1;
+}
+
+.social-link svg {
+  display: block;
+}
+
+.social-link:hover {
+  color: #ffffff;
+  transform: translateY(-1.5px);
+}
+
+
+
+/* --------------------------------------------------------------------------
+   Sliding Navigation Drawer / High-end Leftbar
+/* --------------------------------------------------------------------------
+   Sliding Navigation Drawer / Minimalist & Smooth Leftbar
+   -------------------------------------------------------------------------- */
+.nav-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  background: rgba(4, 6, 10, 0.62);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  opacity: 0;
+  pointer-events: none;
+  visibility: hidden;
+  transition: opacity 0.26s cubic-bezier(0.25, 1, 0.5, 1),
+              visibility 0s linear 0.26s;
+  z-index: 998;
+  will-change: opacity;
+}
+
+.nav-drawer-backdrop.active {
+  opacity: 1;
+  pointer-events: auto;
+  visibility: visible;
+  transition: opacity 0.34s cubic-bezier(0.16, 1, 0.3, 1),
+              visibility 0s linear 0s;
+}
+
+.nav-drawer.nav-links {
+  position: fixed !important;
+  inset: 0 auto 0 0 !important;
+  width: min(340px, 86vw) !important;
+  height: 100vh !important;
+  background: rgba(10, 12, 18, 0.96) !important;
+  backdrop-filter: blur(32px) saturate(180%) !important;
+  -webkit-backdrop-filter: blur(32px) saturate(180%) !important;
+  border: 0 !important;
+  border-right: 1px solid rgba(255, 255, 255, 0.09) !important;
+  box-shadow: none !important;
+  padding: 28px 24px 24px 24px !important;
+  z-index: 999 !important;
+  display: flex !important;
+  flex-direction: column !important;
+  justify-content: space-between !important;
+  box-sizing: border-box !important;
+  overflow-y: auto !important;
+  opacity: 1 !important;
+  pointer-events: none !important;
+  visibility: hidden !important;
+  
+  /* GPU hardware acceleration & solid sheet layer */
+  transform: translate3d(-100%, 0, 0) !important;
+  -webkit-backface-visibility: hidden;
+  backface-visibility: hidden;
+  transform-style: preserve-3d;
+  will-change: transform, box-shadow;
+  
+  /* Closing transition: Fast, responsive and clean slide-out */
+  transition: transform 0.26s cubic-bezier(0.3, 0.7, 0.1, 1),
+              box-shadow 0.26s ease,
+              visibility 0s linear 0.26s !important;
+}
+
+.nav-drawer.nav-links.open {
+  transform: translate3d(0, 0, 0) !important;
+  pointer-events: auto !important;
+  visibility: visible !important;
+  
+  /* High-end glass edge highlight + multi-tier ambient shadow */
+  box-shadow: inset -1px 0 0 rgba(255, 255, 255, 0.08),
+              24px 0 64px rgba(0, 0, 0, 0.65),
+              6px 0 20px rgba(0, 0, 0, 0.35) !important;
+  
+  /* Opening transition: Apple/Linear-style decisive, silky slide */
+  transition: transform 0.35s cubic-bezier(0.16, 1, 0.3, 1),
+              box-shadow 0.35s cubic-bezier(0.16, 1, 0.3, 1),
+              visibility 0s linear 0s !important;
+}
+
+/* Drawer Header */
+.drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 20px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  flex-shrink: 0;
+}
+
+.drawer-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-decoration: none;
+}
+
+.drawer-brand::after {
+  display: none !important;
+  content: none !important;
+}
+
+.drawer-brand .brand-symbol {
+  width: 32px;
+  height: 22px;
+  object-fit: contain;
+}
+
+.drawer-brand .brand-title {
+  color: #f4f6fb;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  line-height: 1;
+}
+
+.drawer-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 22px;
+  border: none;
+  background: transparent;
+  color: #737f94;
+  cursor: pointer;
+  padding: 0;
+  margin-top: 2px;
+  transition: color 0.2s ease, transform 0.2s ease;
+}
+
+.drawer-close svg {
+  width: 18px;
+  height: 18px;
+  stroke: currentColor;
+  pointer-events: none;
+  transition: transform 0.2s ease;
+}
+
+.drawer-close:hover {
+  background: transparent;
+  border: none;
+  color: #ffffff;
+}
+
+.drawer-close:hover svg {
+  transform: translateX(-2px);
+}
+
+.drawer-close:active {
+  transform: scale(0.92);
+}
+
+.drawer-close:focus-visible {
+  outline: none;
+}
+
+/* Drawer Navigation Links */
+.drawer-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 20px 0;
+  flex: 1;
+}
+
+.drawer-link {
+  display: flex !important;
+  align-items: center !important;
+  gap: 14px !important;
+  padding: 10px 12px !important;
+  border-radius: 10px !important;
+  text-decoration: none !important;
+  color: #bcc1d2 !important;
+  font-size: 14.5px !important;
+  font-weight: 550 !important;
+  transition: background 0.16s ease, color 0.16s ease, transform 0.16s ease !important;
+}
+
+.drawer-link::after {
+  display: none !important;
+}
+
+.drawer-link:hover {
+  background: rgba(255, 255, 255, 0.06) !important;
+  color: #ffffff !important;
+  transform: translateX(3px) !important;
+}
+
+.drawer-link.active {
+  background: rgba(255, 255, 255, 0.07) !important;
+  color: #ffffff !important;
+}
+
+.link-num {
+  font-size: 11px;
+  font-weight: 600;
+  color: #5c6476;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  letter-spacing: 0.05em;
+  transition: color 0.16s ease;
+}
+
+.drawer-link:hover .link-num,
+.drawer-link.active .link-num {
+  color: #a78bfa;
+}
+
+.link-label {
+  flex: 1;
+}
+
+/* Drawer Footer */
+.drawer-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-top: 18px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+  flex-shrink: 0;
+}
+
+.drawer-cta {
+  display: flex !important;
+  width: 100% !important;
+  min-height: 48px !important;
+  padding: 0 8px 0 18px !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  border: 1px solid rgba(255, 255, 255, 0.72) !important;
+  border-radius: 13px !important;
+  color: #10131b !important;
+  background: linear-gradient(180deg, #ffffff 0%, #eef0f6 100%) !important;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.25), inset 0 1px 0 #ffffff !important;
+  font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif !important;
+  font-size: 13.5px !important;
+  font-weight: 700 !important;
+  line-height: 1 !important;
+  letter-spacing: -0.018em !important;
+  text-decoration: none !important;
+  transform: translateY(0) !important;
+  transition: transform 160ms ease, box-shadow 160ms ease, background 160ms ease !important;
+  box-sizing: border-box !important;
+}
+
+.drawer-cta::after {
+  display: none !important;
+}
+
+.drawer-cta span {
+  color: #10131b !important;
+  font-weight: 700 !important;
+}
+
+.drawer-cta i {
+  display: grid !important;
+  width: 32px !important;
+  height: 32px !important;
+  place-items: center !important;
+  border-radius: 9px !important;
+  color: #ffffff !important;
+  background: linear-gradient(135deg, #8e70ff, #568eff) !important;
+  box-shadow: 0 6px 16px rgba(92, 88, 235, 0.28) !important;
+  font-style: normal !important;
+  font-size: 14px !important;
+  line-height: 1 !important;
+  transition: transform 160ms ease, background 160ms ease !important;
+  flex-shrink: 0 !important;
+}
+
+.drawer-cta:hover {
+  color: #0a0c12 !important;
+  background: linear-gradient(180deg, #ffffff 0%, #f7f8fb 100%) !important;
+  box-shadow: 0 16px 36px rgba(0, 0, 0, 0.32), inset 0 1px 0 #ffffff !important;
+  transform: translateY(-1px) !important;
+}
+
+.drawer-cta:hover span {
+  color: #0a0c12 !important;
+}
+
+.drawer-cta:hover i {
+  transform: translateX(2px) !important;
+  background: linear-gradient(135deg, #997eff, #689bff) !important;
+}
+
+.drawer-socials {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  padding-top: 2px;
+}
+
+.drawer-socials a {
+  color: #727a8c;
+  transition: color 0.2s ease;
+  display: inline-flex;
+}
+
+.drawer-socials a:hover {
+  color: #ffffff;
+}
+
+body.menu-locked {
+  overflow: hidden;
+}
+
+/* --------------------------------------------------------------------------
+   Responsive adjustments
+   -------------------------------------------------------------------------- */
+@media (max-width: 860px) {
+  .header-inner {
+    padding: 0 20px;
+    height: 64px;
+  }
+
+  .menu-text {
+    display: none;
+  }
+
+  .header-socials {
+    gap: 13px;
+  }
+
+  .brand-symbol {
+    width: 30px;
+    height: 20px;
+  }
+
+  .brand-title {
+    font-size: 11.5px;
+    letter-spacing: 0.16em;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .nav-cta.button-primary { animation: none; }
+  .nav-drawer.nav-links,
+  .nav-drawer.nav-links.open,
+  .nav-drawer-backdrop,
+  .nav-drawer-backdrop.active,
+  .drawer-header,
+  .nav-drawer.open .drawer-header,
+  .drawer-link,
+  .nav-drawer.open .drawer-link,
+  .drawer-footer,
+  .nav-drawer.open .drawer-footer {
+    transition: none !important;
+    transform: none !important;
+    opacity: 1 !important;
+  }
 }

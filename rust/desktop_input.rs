@@ -66,7 +66,7 @@ impl Target<'_> {
     }
 }
 
-pub(super) fn execute(command: &str, input: Value) -> ToolResult {
+pub(super) fn execute(command: &str, input: Value, legacy: Option<&holds::Legacy>) -> ToolResult {
     let args: Args = parse(input)?;
     let handle_value = args
         .window_handle
@@ -225,22 +225,36 @@ pub(super) fn execute(command: &str, input: Value) -> ToolResult {
                 })
                 .collect::<ToolResult<Vec<_>>>()?;
             target.guard(Some(start))?;
+            if let Some(guard) = legacy {
+                guard.check()?
+            }
             cursor(start)?;
             let start_hit = target.guard(Some(start))?;
             require_cursor(start)?;
-            send_input(&[mouse_event(down)], "SCREEN_INPUT_FAILED")?;
-            let mut release = Release(Some(up));
+            let borrowed = legacy.is_some_and(holds::Legacy::borrowed);
+            if let Some(guard) = legacy {
+                guard.check()?
+            }
+            if !borrowed {
+                send_input(&[mouse_event(down)], "SCREEN_INPUT_FAILED")?;
+            }
+            let mut release = Release((!borrowed).then_some(up));
             let clock = std::time::Instant::now();
             for (index, pt) in path.into_iter().enumerate() {
                 let until =
                     Duration::from_millis(duration as u64 * (index + 1) as u64 / steps as u64);
                 std::thread::sleep(until.saturating_sub(clock.elapsed()));
                 target.guard(None)?;
+                if let Some(guard) = legacy {
+                    guard.check()?
+                }
                 cursor(pt)?;
             }
             target.guard(None)?;
             require_cursor(end)?;
-            send_input(&[mouse_event(up)], "SCREEN_INPUT_FAILED")?;
+            if !borrowed {
+                send_input(&[mouse_event(up)], "SCREEN_INPUT_FAILED")?;
+            }
             release.0 = None;
             if relative {
                 let info = target.description();

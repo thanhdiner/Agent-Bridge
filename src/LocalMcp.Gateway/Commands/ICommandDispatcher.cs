@@ -12,5 +12,9 @@ public interface ICommandDispatcher
     );
 
     void CompleteCommand(Guid commandId, CommandResult<JsonElement> result);
+    void CompleteCommandFromConnection(Guid commandId, CommandResult<JsonElement> result, string connectionId) =>
+        CompleteCommand(commandId, result);
     void CancelPendingCommandsForDevice(string deviceId);
+    void CancelPendingCommandsForConnection(string connectionId, string deviceId) =>
+        CancelPendingCommandsForDevice(deviceId);
 }

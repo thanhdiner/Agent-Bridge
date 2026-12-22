@@ -1,4 +1,5 @@
 using LocalMcp.Gateway.Hubs;
+using LocalMcp.Gateway.Mcp;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
@@ -34,6 +35,11 @@ public sealed class GatewayHealthFactory : WebApplicationFactory<AgentHub>
         });
         builder.ConfigureServices(services =>
         {
+            services.PostConfigure<ExternalMcpOptions>(options =>
+            {
+                foreach (var server in options.Servers.Values)
+                    server.InitializeOnStartup = server.UseInstalledProvider = false;
+            });
             services.PostConfigure<JwtBearerOptions>(JwtBearerDefaults.AuthenticationScheme, options =>
             {
                 options.ConfigurationManager = new StaticConfigurationManager<OpenIdConnectConfiguration>(

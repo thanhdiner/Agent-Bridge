@@ -9,17 +9,21 @@ namespace LocalMcp.Gateway.Security;
 
 public sealed class AgentTokenAuthHandler : AuthenticationHandler<AuthenticationSchemeOptions>
 {
+    internal const string DeviceClaim = "agentbridge:device_id";
     private readonly AgentSecurityOptions _agentSecurityOptions;
+    private readonly SharedDeviceStore _sharedDevices;
     private readonly string? _expectedToken;
 
     public AgentTokenAuthHandler(
         IOptionsMonitor<AuthenticationSchemeOptions> options,
         ILoggerFactory logger,
         UrlEncoder encoder,
-        IOptions<AgentSecurityOptions> agentSecurityOptions)
+        IOptions<AgentSecurityOptions> agentSecurityOptions,
+        SharedDeviceStore sharedDevices)
         : base(options, logger, encoder)
     {
         _agentSecurityOptions = agentSecurityOptions.Value;
+        _sharedDevices = sharedDevices;
 
         // Fetch expected token at startup/handler creation
         var envVarName = _agentSecurityOptions.TokenEnvironmentVariable;
@@ -37,6 +41,18 @@ public sealed class AgentTokenAuthHandler : AuthenticationHandler<Authentication
 
     protected override Task<AuthenticateResult> HandleAuthenticateAsync()
     {
+        if (_sharedDevices.Enabled)
+        {
+            var deviceId = Request.Query["deviceId"].ToString();
+            var deviceToken = ReadBearerToken(Request);
+            if (deviceToken is null || !_sharedDevices.AuthenticateDevice(deviceId, deviceToken))
+                return Task.FromResult(AuthenticateResult.Fail("Invalid shared device credential."));
+
+            var identity = new ClaimsIdentity([new Claim(DeviceClaim, deviceId)], Scheme.Name);
+            return Task.FromResult(AuthenticateResult.Success(
+                new AuthenticationTicket(new ClaimsPrincipal(identity), Scheme.Name)));
+        }
+
         // 1. Retrieve the token from Authorization header or access_token query param
         string? token = null;
 
@@ -82,6 +98,14 @@ public sealed class AgentTokenAuthHandler : AuthenticationHandler<Authentication
         }
 
         return Task.FromResult(AuthenticateResult.Fail("Invalid Agent token."));
+    }
+
+    internal static string? ReadBearerToken(HttpRequest request)
+    {
+        var header = request.Headers.Authorization.ToString();
+        return header.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
+            ? header["Bearer ".Length..].Trim()
+            : null;
     }
 
     private ClaimsPrincipal CreateAgentPrincipal()

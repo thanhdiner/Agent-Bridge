@@ -1,5 +1,10 @@
 use std::{ffi::c_void, mem::size_of, time::Duration};
 
+#[path = "desktop_feedback.rs"]
+pub(crate) mod feedback;
+
+#[path = "desktop_holds.rs"]
+pub(crate) mod holds;
 #[path = "desktop_input.rs"]
 mod input;
 #[path = "desktop_process.rs"]
@@ -17,7 +22,11 @@ use windows::{
     Win32::{
         Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM},
         Graphics::{Dwm::*, Gdi::*},
-        System::{Diagnostics::ToolHelp::*, RemoteDesktop::ProcessIdToSessionId},
+        System::{
+            Diagnostics::ToolHelp::*,
+            RemoteDesktop::ProcessIdToSessionId,
+            Threading::{AttachThreadInput, GetCurrentThreadId},
+        },
         UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
     core::BOOL,
@@ -33,6 +42,9 @@ pub fn enable_physical_coordinates() {
 }
 
 pub fn execute(command: &str, args: Value) -> ToolResult {
+    scoped(command, args, None)
+}
+pub fn scoped(command: &str, args: Value, legacy: Option<&holds::Legacy>) -> ToolResult {
     match command {
         "WindowListCommand" => window_list(parse(args)?),
         "WindowFocusCommand" => {
@@ -63,7 +75,7 @@ pub fn execute(command: &str, args: Value) -> ToolResult {
         "WindowClickCommand"
         | "WindowDragCommand"
         | "ScreenDragCommand"
-        | "ScreenScrollCommand" => input::execute(command, args),
+        | "ScreenScrollCommand" => input::execute(command, args, legacy),
         "UiTypeTextCommand" | "UiPressKeyCommand" => keyboard(command, parse(args)?),
         "ClipboardGetCommand" => {
             let args: ClipboardArgs = parse(args)?;
@@ -274,8 +286,7 @@ pub fn focus(window: HWND) -> ToolResult<()> {
     if wait_until(Duration::from_millis(300), foreground) {
         return Ok(());
     }
-    // Try the target's UI Automation provider once. Do not steal a foreground
-    // change that happened while waiting or synthesize a key to unlock focus.
+    // Do not take focus back after it moved to a different window while waiting.
     shell::require_input_desktop(&[window])?;
     if unchanged() && unsafe { GetForegroundWindow() } == current {
         let _ = uia::request_window_focus(window);
@@ -283,7 +294,93 @@ pub fn focus(window: HWND) -> ToolResult<()> {
             return Ok(());
         }
     }
+    if unchanged()
+        && request_foreground_via_input_queue(window, identity, current)?
+        && wait_until(Duration::from_millis(500), foreground)
+    {
+        return Ok(());
+    }
     Err(failure())
+}
+
+struct InputQueueAttachment {
+    caller: u32,
+    foreground: u32,
+}
+
+impl Drop for InputQueueAttachment {
+    fn drop(&mut self) {
+        let _ = unsafe { AttachThreadInput(self.caller, self.foreground, false) };
+    }
+}
+
+fn request_foreground_via_input_queue(
+    window: HWND,
+    identity: (u32, u32),
+    previous: HWND,
+) -> ToolResult<bool> {
+    let Ok(source) = window_identity(previous) else {
+        return Ok(false);
+    };
+    let caller = unsafe { GetCurrentThreadId() };
+    if source.0 == caller
+        || window_identity(window).ok() != Some(identity)
+        || unsafe { GetForegroundWindow() } != previous
+    {
+        return Ok(false);
+    }
+    shell::require_input_desktop(&[previous, window])?;
+    // Do not attach to an unresponsive queue. WM_NULL leaves both windows unchanged.
+    for hwnd in [previous, window] {
+        let responded = unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                WM_NULL,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
+                100,
+                None,
+            )
+        };
+        if responded.0 == 0 {
+            return Ok(false);
+        }
+    }
+    let same_windows = || {
+        window_identity(previous).ok() == Some(source)
+            && window_identity(window).ok() == Some(identity)
+            && unsafe { GetForegroundWindow() } == previous
+    };
+    // Tokio's blocking worker may never have created a Win32 message queue.
+    let _ = unsafe { PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE) };
+    let mut info = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    let busy = GUI_INMENUMODE | GUI_INMOVESIZE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE;
+    if unsafe { GetGUIThreadInfo(source.0, &mut info) }.is_err()
+        || (info.flags & busy).0 != 0
+        || !info.hwndCapture.is_invalid()
+        // AttachThreadInput resets keyboard state. Leave ongoing user input alone.
+        || (1..=254).any(|key| unsafe { GetAsyncKeyState(key) } < 0)
+        || !same_windows()
+        || !unsafe { AttachThreadInput(caller, source.0, true).as_bool() }
+    {
+        return Ok(false);
+    }
+    let attachment = InputQueueAttachment {
+        caller,
+        foreground: source.0,
+    };
+    let issued = same_windows();
+    if issued {
+        let _ = unsafe { SetForegroundWindow(window) };
+    }
+    // Keep both queues joined only for the activation request, never while waiting,
+    // calling UI Automation, or sending keyboard/mouse input.
+    drop(attachment);
+    Ok(issued)
 }
 
 fn window_identity(window: HWND) -> ToolResult<(u32, u32)> {
@@ -610,6 +707,20 @@ fn screenshot(args: Screenshot) -> ToolResult {
     let monitors = monitors()?;
     let screen = virtual_screen(&monitors);
     let window = args.window_handle.as_deref().map(handle).transpose()?;
+    #[cfg(feature = "dev-live-preview")]
+    let check_preview = || -> ToolResult<()> {
+        if let Some(process) = args.preview_pid {
+            let target = window.ok_or_else(|| ToolError::invalid("Missing preview window"))?;
+            shell::require_input_desktop(&[target])?;
+            require_foreground(target)?;
+            if process == 0 || pid(target) != process {
+                return Err(ToolError::new("WINDOW_GUARD_MISMATCH", "Window changed"));
+            }
+        }
+        Ok(())
+    };
+    #[cfg(feature = "dev-live-preview")]
+    check_preview()?;
     let max_w = within(
         args.max_width
             .unwrap_or(if window.is_some() { 1920 } else { 4096 }),
@@ -685,6 +796,13 @@ fn screenshot(args: Screenshot) -> ToolResult {
     let w = ((f64::from(original_w) * scale).floor() as i32).max(1);
     let h = ((f64::from(original_h) * scale).floor() as i32).max(1);
     let png = capture_png(area, w, h)?;
+    #[cfg(feature = "dev-live-preview")]
+    if args.preview_pid.is_some() {
+        check_preview()?;
+        if intersection(rect(window.unwrap())?, screen) != Some(area) {
+            return Err(ToolError::new("WINDOW_GUARD_MISMATCH", "Window moved"));
+        }
+    }
     if png.len() > 6 * 1024 * 1024 {
         return Err(ToolError::new(
             "SCREEN_SCREENSHOT_TOO_LARGE",
@@ -714,12 +832,26 @@ fn screenshot(args: Screenshot) -> ToolResult {
 }
 
 fn capture_png(area: RECT, width: i32, height: i32) -> ToolResult<Vec<u8>> {
+    encode_png(&capture_rgb(area, width, height, None)?, width, height)
+}
+
+fn capture_rgb(area: RECT, width: i32, height: i32, window: Option<HWND>) -> ToolResult<Vec<u8>> {
+    capture_surface(area, width, height, window, false)
+}
+
+fn capture_surface(
+    area: RECT,
+    width: i32,
+    height: i32,
+    window: Option<HWND>,
+    render: bool,
+) -> ToolResult<Vec<u8>> {
     const CODE: &str = "SCREEN_SCREENSHOT_FAILED";
-    struct Screen(HDC);
+    struct Screen(HDC, Option<HWND>);
     impl Drop for Screen {
         fn drop(&mut self) {
             unsafe {
-                ReleaseDC(None, self.0);
+                ReleaseDC(self.1, self.0);
             }
         }
     }
@@ -736,7 +868,16 @@ fn capture_png(area: RECT, width: i32, height: i32) -> ToolResult<Vec<u8>> {
         }
     }
 
-    let screen = Screen(unsafe { GetDC(None) });
+    let screen = Screen(
+        unsafe {
+            if window.is_some() {
+                GetWindowDC(window)
+            } else {
+                GetDC(None)
+            }
+        },
+        window,
+    );
     if screen.0.is_invalid() {
         return Err(ToolError::new(CODE, "Cannot open screen device context"));
     }
@@ -770,36 +911,72 @@ fn capture_png(area: RECT, width: i32, height: i32) -> ToolResult<Vec<u8>> {
             return Err(ToolError::new(CODE, "Cannot select capture bitmap"));
         }
         let _ = SetStretchBltMode(memory.0, HALFTONE);
-        let copied = StretchBlt(
-            memory.0,
-            0,
-            0,
-            width,
-            height,
-            Some(screen.0),
-            area.left,
-            area.top,
-            area.right - area.left,
-            area.bottom - area.top,
-            SRCCOPY | CAPTUREBLT,
-        )
-        .as_bool();
+        let copied = if render {
+            #[link(name = "user32")]
+            unsafe extern "system" {
+                fn PrintWindow(hwnd: HWND, dc: HDC, flags: u32) -> BOOL;
+            }
+            PrintWindow(
+                window.expect("window render"),
+                memory.0,
+                PW_RENDERFULLCONTENT,
+            )
+            .as_bool()
+        } else {
+            StretchBlt(
+                memory.0,
+                0,
+                0,
+                width,
+                height,
+                Some(screen.0),
+                area.left,
+                area.top,
+                area.right - area.left,
+                area.bottom - area.top,
+                if window.is_some() {
+                    SRCCOPY
+                } else {
+                    SRCCOPY | CAPTUREBLT
+                },
+            )
+            .as_bool()
+        };
         let _ = SelectObject(memory.0, previous);
         if !copied || !GdiFlush().as_bool() {
             return Err(ToolError::new(CODE, "Windows could not copy screen pixels"));
         }
         std::slice::from_raw_parts(bits.cast::<u8>(), (width * height * 4) as usize)
     };
-    let mut rgb = Vec::with_capacity((width * height * 3) as usize);
-    for px in bitmap_pixels.as_chunks::<4>().0 {
-        rgb.extend([px[2], px[1], px[0]]);
+    let mut rgb = vec![0u8; (width * height * 3) as usize];
+    bgra_to_rgb(bitmap_pixels, &mut rgb);
+    Ok(rgb)
+}
+
+fn bgra_to_rgb(src: &[u8], dst: &mut [u8]) {
+    for (out, pixel) in dst
+        .as_chunks_mut::<3>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<4>().0)
+    {
+        *out = [pixel[2], pixel[1], pixel[0]];
     }
+}
+
+fn encode_png(rgb: &[u8], width: i32, height: i32) -> ToolResult<Vec<u8>> {
+    const CODE: &str = "SCREEN_SCREENSHOT_FAILED";
     let mut png = Vec::new();
     let mut encoder = png::Encoder::new(&mut png, width as u32, height as u32);
     encoder.set_color(png::ColorType::Rgb);
+    // Avoid an adaptive filter search on the latency-sensitive bounded frames.
+    if width <= 1280 && height <= 900 {
+        encoder.set_compression(png::Compression::Fast);
+        encoder.set_filter(png::Filter::Up);
+    }
     let mut writer = encoder.write_header().map_err(|error| os(CODE, error))?;
     writer
-        .write_image_data(&rgb)
+        .write_image_data(rgb)
         .map_err(|error| os(CODE, error))?;
     writer.finish().map_err(|error| os(CODE, error))?;
     Ok(png)
@@ -1164,6 +1341,8 @@ struct MoveWindow {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Screenshot {
+    #[cfg(feature = "dev-live-preview")]
+    preview_pid: Option<u32>,
     window_handle: Option<String>,
     monitor_index: Option<i32>,
     x: Option<i32>,
@@ -1243,6 +1422,29 @@ mod click_tests {
     #[test]
     #[ignore = "requires the active interactive Windows desktop"]
     fn foreground_window_click_toggles_a_real_win32_checkbox() {
+        with_checkbox(false, false, false)
+    }
+
+    #[test]
+    #[ignore = "requires the active interactive Windows desktop"]
+    fn input_leases_on_safe_windows_fixture() {
+        with_checkbox(true, false, false)
+    }
+
+    #[test]
+    #[ignore = "requires the active interactive Windows desktop"]
+    fn feedback_windows_fixture() {
+        with_checkbox(false, true, false)
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Debug data directory and the interactive Windows desktop"]
+    fn capture_modes_benchmark() {
+        assert!(cfg!(debug_assertions) && std::env::var_os("AGENTBRIDGE_DEV_DATA_DIR").is_some());
+        with_checkbox(false, true, true)
+    }
+
+    fn with_checkbox(leases: bool, feedback_test: bool, bench: bool) {
         enable_physical_coordinates();
         let list = monitors().unwrap();
         let monitor = list
@@ -1254,14 +1456,18 @@ mod click_tests {
         let (stop, stopped) = mpsc::channel::<()>();
         let window_thread = std::thread::spawn(move || unsafe {
             let window = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                (if bench {
+                    WS_EX_APPWINDOW
+                } else {
+                    WS_EX_TOOLWINDOW
+                }) | WS_EX_TOPMOST,
                 w!("STATIC"),
                 w!("AgentBridge physical click test"),
                 WS_POPUP | WS_CAPTION | WS_VISIBLE,
                 origin.left + 30,
                 origin.top + 30,
-                240,
-                140,
+                if bench { 960 } else { 240 },
+                if bench { 540 } else { 140 },
                 None,
                 None,
                 None,
@@ -1283,12 +1489,29 @@ mod click_tests {
                 None,
             )
             .unwrap();
+            if feedback_test {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("EDIT"),
+                    w!(""),
+                    WS_CHILD | WS_VISIBLE | WS_BORDER,
+                    10,
+                    55,
+                    200,
+                    27,
+                    Some(window),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            }
             let peer = CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 w!("STATIC"),
                 w!("AgentBridge focus peer fixture"),
                 WS_POPUP | WS_CAPTION | WS_VISIBLE,
-                origin.left + 290,
+                origin.left + if bench { 1000 } else { 290 },
                 origin.top + 30,
                 235,
                 120,
@@ -1353,7 +1576,38 @@ mod click_tests {
             }
             require_foreground(fixture)
         };
+        if leases || feedback_test {
+            let mut old = POINT::default();
+            unsafe { GetCursorPos(&mut old) }.unwrap();
+            let result = std::panic::catch_unwind(|| {
+                activate().unwrap();
+                if bench {
+                    feedback::benchmark(&window, box_rect);
+                    return;
+                }
+                if feedback_test {
+                    feedback::windows_fixture(&window, &peer, box_rect);
+                    return;
+                }
+                holds::tests::windows_fixture(&window, &peer);
+            });
+            let _ = stop.send(());
+            window_thread.join().unwrap();
+            let _ = unsafe { SetCursorPos(old.x, old.y) };
+            if let Err(panic) = result {
+                std::panic::resume_unwind(panic)
+            }
+            return;
+        }
         let clicked = activate().and_then(|()| {
+            let peer_window = self::handle(&peer)?;
+            let (thread, process) = window_identity(peer_window)?;
+            assert!(!request_foreground_via_input_queue(
+                peer_window,
+                (thread, process.wrapping_add(1)),
+                fixture,
+            )?);
+            require_foreground(fixture)?;
             assert_eq!(
                 execute("WindowFocusCommand", json!({"windowHandle":peer}))?["isForeground"],
                 true

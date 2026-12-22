@@ -28,4 +28,6 @@ public sealed class ExternalMcpServerOptions
     public int ToolCallTimeoutSeconds { get; set; } = 120;
 
     public bool InitializeOnStartup { get; set; }
+
+    public bool UseInstalledProvider { get; set; } = true;
 }

@@ -110,7 +110,7 @@ codex mcp list
 
 ## External providers in Rust cục bộ
 
-Full Pack targets the 181-tool Shared catalog, with 94 built-in definitions and 87 allowlisted external names. The external breakdown is Chrome DevTools 29, Playwright 23, GitHub 22, Memory 9, Context7 2, Fetch 1, and Sequential Thinking 1. The paired Windows Agent advertises tools from those providers after discovery and Full Access confirmation. The default managed browser providers start separate headless sessions, using an installed Chrome or Edge when available. The installer downloads the pinned Playwright Chromium when necessary.
+Full Pack targets the 187-tool Shared catalog, with 100 built-in definitions and 87 allowlisted external names. The external breakdown is Chrome DevTools 29, Playwright 23, GitHub 22, Memory 9, Context7 2, Fetch 1, and Sequential Thinking 1. The paired Windows Agent advertises tools from those providers after discovery and Full Access confirmation. The default managed browser providers start separate headless sessions, using an installed Chrome or Edge when available. The installer downloads the pinned Playwright Chromium when necessary.
 
 Memory, Fetch, Sequential Thinking, Context7, and GitHub run in Rust. Full Pack uses one private pinned Node runtime for Chrome DevTools and Playwright. Node, private MinGit and private PowerShell 7 downloads are checked against pinned SHA-256 values. npm verifies package integrity from the lockfile, including transitive packages. Playwright uses its locked browser revision and, when needed, the official download pipeline with download-size verification. Git and PowerShell already available on the machine are reused. Rust and other project-specific toolchains are supplied by the project. [Official Node distribution](https://nodejs.org/dist/v24.22.3/) · [Playwright browser downloads](https://playwright.dev/docs/browsers)
 
@@ -279,6 +279,7 @@ Use HTTPS for a Gateway on another machine. Once registered, activate the Rust d
 | Chrome targets | *chrome_targets_list*, *chrome_target_snapshot*, *chrome_target_evaluate* |
 | Developer workflows | *project_verify*, *dev_session_run*, *process_tree_supervisor*, *browser_extension_inspect*, *dom_event_trace*, *extension_dev_workflow*, *visual_regression_compare* |
 | Screenshots and pointer | *screen_screenshot*, *window_screenshot*, *screen_click*, *screen_double_click*, *screen_right_click*, *screen_scroll*, *screen_drag*, *window_click*, *window_drag* |
+| Held input | *mouse_down*, *mouse_up*, *key_down*, *key_up*, *hold_extend*, *release_all* |
 | UI Automation and keyboard | *ui_tree*, *ui_find*, *ui_click*, *ui_type_text*, *ui_hotkey*, *ui_focus*, *ui_get_state*, *ui_get_value*, *ui_set_value*, *ui_get_text*, *ui_toggle*, *ui_expand_collapse*, *ui_select*, *ui_range_value*, *ui_scroll*, *ui_wait*, *ui_grid_read*, *ui_grid_select* |
 | Clipboard | *clipboard_get*, *clipboard_set* |
 
@@ -291,6 +292,27 @@ Application discovery searches Windows App Paths, system directories, and common
 Git push uses a configured HTTPS remote and credentials already available to Git Credential Manager. Visible PowerShell runs as the desktop user. Dev session health checks use local addresses. Chrome target commands use the local `DevToolsActivePort` endpoint and Chrome's connection approval. The higher-level browser workflows use the Chrome DevTools MCP provider and honor the worker's external tool allowlist on Shared.
 
 The cloned [.NET implementation](README.md) includes the WPF control center, Android ADB agent, PowerShell sessions, Git tools, Chrome integration, and extended desktop tools. Use the .NET Windows agent for commands beyond the native list.
+
+## Holding Windows input
+
+Enable desktop access and obtain the foreground handle from `window_list`. Down calls never activate a window. Both accept `expectedProcessId` and `expectedWindowTitle` for stricter identity checks. Mouse coordinates are physical screen pixels and must hit the foreground window. An optional `monitorIndex` checks the display.
+
+| Tool | Example arguments for stdio |
+|---|---|
+| `key_down` | `{"expectedForegroundWindowHandle":"0x1234","key":"Shift","leaseMs":15000}` |
+| `mouse_down` | `{"expectedForegroundWindowHandle":"0x1234","x":450,"y":320,"button":"left"}` |
+| `hold_extend` | `{"button":"left","leaseMs":60000}` |
+| `mouse_up` | `{"button":"left"}` |
+| `key_up` | `{"key":"Shift"}` |
+| `release_all` | `{}` |
+
+Use one key per call, using the names supported by `ui_hotkey`, including Ctrl, Alt, Shift and Win. Buttons are left (default), middle and right. Each down and renewal grants 1–60,000 ms, default 10,000 ms. Renew exactly one key or button before expiry. Renewal sets a new deadline from now, with no cumulative limit. A lost hold returns `HOLD_NOT_FOUND` on renewal. Release calls return a count and are safe to repeat even after focus changes. Call `release_all` in cleanup.
+
+One input session can hold multiple controls on the same foreground window. Move a held button with `screen_drag` or `window_drag` using that button and the current point as the start. The drag leaves the button down and stops if the hold ends. Ordinary drags still press and release. A conflicting click, hotkey or second owner receives `INPUT_BUSY`.
+
+Stdio binds ownership to the connection. Rust Shared HTTP is stateless. Omit `inputSession` on the first down, then pass the returned private `inputSession` and the same `deviceId` to subsequent input calls, including drag and cleanup. The Gateway scopes it to the authenticated account, device and live agent connection. A completed HTTP request does not signal disconnection. If a client silently disappears between calls, the current lease bounds the hold.
+
+The watchdog checks deadlines, foreground identity and interactive desktop independently of tool execution. Cancellation, detected transport loss, revoked access and normal shutdown trigger cleanup. The agent refuses already pressed controls and yields ownership when it observes outside input on that control. Failed releases remain pending for retry while the process is running. A forced process kill or an OS that blocks injection can prevent cleanup.
 
 ## Checks
 

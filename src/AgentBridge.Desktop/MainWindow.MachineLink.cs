@@ -17,6 +17,9 @@ public partial class MainWindow
 
     private async Task RefreshActivationStatusAsync(bool showErrors)
     {
+        if (_supervisor.IsSharedGateway)
+            return;
+
         if (_isCheckingActivationStatus)
             return;
 

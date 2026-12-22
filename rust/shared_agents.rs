@@ -35,7 +35,7 @@ struct Job {
     command: Value,
     reply: oneshot::Sender<Value>,
     expected_tool: Option<Tool>,
-    authorize: Option<Box<dyn FnOnce() -> bool + Send>>,
+    authorize: Option<Box<dyn Fn() -> bool + Send>>,
 }
 
 impl Job {
@@ -104,7 +104,7 @@ impl Agents {
         id: &str,
         command: Value,
         expected_tool: Option<Tool>,
-        authorize: Option<Box<dyn FnOnce() -> bool + Send>>,
+        authorize: Option<Box<dyn Fn() -> bool + Send>>,
     ) -> Result<Value> {
         let external = command["commandType"] == SHARED_COMMAND;
         let timeout_seconds = match command["commandType"].as_str() {
@@ -317,6 +317,20 @@ impl Drop for Registration<'_> {
     }
 }
 
+struct InputWatch {
+    until: time::Instant,
+    expiry: u64,
+    authorize: Box<dyn Fn() -> bool + Send>,
+}
+
+async fn cancel_input(socket: &mut WebSocket, key: &str) -> Result<()> {
+    send(
+        socket,
+        json!({"type":1,"target":"CancelInput","arguments":[key]}),
+    )
+    .await
+}
+
 async fn serve(
     socket: &mut WebSocket,
     mut input: String,
@@ -325,6 +339,10 @@ async fn serve(
     registration: &Registration<'_>,
 ) -> Result<()> {
     let mut pending = HashMap::<String, oneshot::Sender<Value>>::new();
+    let mut sessions = HashMap::<String, InputWatch>::new();
+    let mut requests = HashMap::<String, String>::new();
+    let mut check = time::interval(Duration::from_millis(200));
+    check.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut ping = time::interval(Duration::from_secs(10));
     ping.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut last_received = time::Instant::now();
@@ -337,7 +355,12 @@ async fn serve(
                         .as_str()
                         .and_then(|key| pending.remove(key))
                     {
-                        let _ = reply.send(result.clone());
+                        let key = requests.remove(result["commandId"].as_str().unwrap());
+                        if reply.send(result.clone()).is_err()
+                            && let Some(key) = key
+                        {
+                            cancel_input(socket, &key).await?;
+                        }
                     }
                 }
                 Some(1) if message["target"] == "UpdateExternalCatalog" => {
@@ -356,6 +379,23 @@ async fn serve(
         tokio::select! {
             biased;
             _ = stopped.changed() => return Ok(()),
+            _ = check.tick(), if !sessions.is_empty() || !requests.is_empty()=>{
+                let mut cancel=std::collections::BTreeSet::new();
+                requests.retain(|id,key|{
+                    if pending.get(id).is_none_or(|reply|reply.is_closed()){
+                        cancel.insert(key.clone());
+                        false
+                    }else{true}
+                });
+                sessions.retain(|key,watch|{
+                    if watch.expiry<=jsonwebtoken::get_current_timestamp() || !(watch.authorize)(){
+                        cancel.insert(key.clone());
+                        return false
+                    }
+                    watch.until>time::Instant::now()
+                });
+                for key in cancel{cancel_input(socket,&key).await?;}
+            }
             _ = ping.tick() => {
                 ensure!(last_received.elapsed() < Duration::from_secs(35), "Windows Agent stopped responding");
                 send(socket, json!({"type":6})).await?;
@@ -372,17 +412,25 @@ async fn serve(
                     let _ = job.reply.send(changed);
                     continue;
                 }
-                if pending.len() >= MAX_PENDING {
+                let cleanup=matches!(job.command["commandType"].as_str(),Some("ReleaseAllCommand"|"KeyUpCommand"|"MouseUpCommand"|"HoldExtendCommand"));
+                if pending.len() >= MAX_PENDING + if cleanup {4}else{0} {
                     let busy = job.busy();
                     let _ = job.reply.send(busy);
                     continue;
                 }
-                if job.authorize.take().is_some_and(|authorize| !authorize()) {
+                if job.authorize.as_ref().is_some_and(|authorize| !authorize()) || job.command["inputExpiry"].as_u64().is_some_and(|exp|exp<=jsonwebtoken::get_current_timestamp()) {
                     let denied = job.access_changed();
                     let _ = job.reply.send(denied);
                     continue;
                 }
                 let id = job.command["commandId"].as_str().context("Missing command ID")?.to_owned();
+                if let Some(key)=job.command["inputOwner"].as_str(){
+                    requests.insert(id.clone(),key.to_owned());
+                    if (job.command["captureExpiry"].is_u64() || matches!(job.command["commandType"].as_str(),Some("MouseDownCommand"|"KeyDownCommand"|"HoldExtendCommand"))) && let Some(authorize)=job.authorize.take(){
+                        // Maximum dispatch wait plus maximum live lease. A renewal replaces this watch.
+                        sessions.insert(key.to_owned(),InputWatch{until:time::Instant::now()+Duration::from_secs(106),expiry:job.command["inputExpiry"].as_u64().unwrap_or_default(),authorize});
+                    }
+                }
                 pending.insert(id, job.reply);
                 send(socket, json!({"type":1,"target":"ReceiveCommand","arguments":[job.command]})).await?;
             }
@@ -541,6 +589,41 @@ mod tests {
             ]}),
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn input_sessions_cancel_on_dropped_request_and_revocation() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (agents, url, server) = fixture().await;
+        let (mut socket, _) = connect(&url).await;
+        for id in 1..=2 {
+            let grant = Arc::new(AtomicBool::new(true));
+            let allowed = grant.clone();
+            let agent = agents.clone();
+            let command = json!({"deviceId":DEVICE,"commandType":"KeyDownCommand","commandId":id.to_string(),"inputOwner":id.to_string(),"inputExpiry":jsonwebtoken::get_current_timestamp()+120});
+            let job = tokio::spawn(async move {
+                agent
+                    .invoke_checked(
+                        DEVICE,
+                        command,
+                        None,
+                        Some(Box::new(move || allowed.load(Ordering::SeqCst))),
+                    )
+                    .await
+            });
+            receive_job(&mut socket, id).await;
+            if id == 1 {
+                job.abort();
+            } else {
+                complete_job(&mut socket, id).await;
+                job.await.unwrap().unwrap();
+                grant.store(false, Ordering::SeqCst);
+            }
+            let cancel = next_message(&mut socket).await;
+            assert_eq!(cancel["target"], "CancelInput");
+            assert_eq!(cancel["arguments"][0], id.to_string());
+        }
+        server.abort();
     }
 
     #[tokio::test]

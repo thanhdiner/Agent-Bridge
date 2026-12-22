@@ -1,0 +1,5 @@
+Pillow==13.0.0
+playwright==1.63.0
+pyinstaller==6.22.3
+mcp==1.30.0
+pywin32==311; sys_platform == 'win32'

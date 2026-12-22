@@ -192,9 +192,9 @@
           <h4>Cài RC.3 trên Windows</h4>
           <ol class="instructions">
             <li>Lấy bộ cài x64 <strong>0.1.1-rc.3</strong> chưa ký từ người quản lý dự án. Khi trang nằm trong thư mục <code>landing</code> của repo có sẵn artifact, mở <a href="../artifacts/inno-rust/0.1.1-rc.3/AgentBridge-Rust-Setup-win-x64.exe">installer cục bộ (7,87 MiB)</a> và <a href="../artifacts/inno-rust/0.1.1-rc.3/SHA256SUMS.txt">tệp SHA-256</a>. Nếu chỉ nhận file HTML này, hãy xin kèm bộ cài và checksum.</li>
-            <li>Đối chiếu SHA-256 với tệp SHA-256 đi kèm đúng bộ cài RC.3 trước khi chạy. Có thể dùng PowerShell nếu cần kiểm tra checksum, còn quy trình cài và ghép máy thực hiện trong giao diện.
+            <li>Đối chiếu SHA-256 của đúng bộ cài RC.3 trước khi chạy. Có thể dùng PowerShell nếu cần kiểm tra checksum, còn quy trình cài và ghép máy thực hiện trong giao diện.
               <code class="hash">Get-FileHash -Algorithm SHA256 .\AgentBridge-Rust-Setup-win-x64.exe</code>
-
+              <code class="hash">ba96e3d037220bf8cd05274c9ba5ab95f0ed6e34dbaf4a61d0dc2285348ceec4</code>
             </li>
             <li>Giữ <strong>Full Pack</strong> mặc định. Dự trù khoảng 50 MiB tải xuống nếu đã có Chrome hoặc Edge, Git và PowerShell 7, hoặc tới khoảng 450 MiB khi cần các gói dự phòng. Chọn <strong>Core</strong> nếu muốn bỏ qua lượt tải dependency.</li>
             <li>Từ Start, mở <strong>AgentBridge Self-host Setup</strong>. Trong ứng dụng AgentBridge, có thể mở lại từ <strong>Thiết lập self-host</strong>.</li>

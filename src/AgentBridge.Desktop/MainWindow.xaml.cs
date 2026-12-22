@@ -97,6 +97,21 @@ public partial class MainWindow : FluentWindow
 
     private void WorkspacesNav_Click(object sender, RoutedEventArgs e) => ShowWorkspaces();
 
+    private async void SharedGateway_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var dialog = new SharedGatewayWindow { Owner = this };
+            dialog.ShowDialog();
+            if (dialog.ProfileChanged)
+                await _supervisor.RestartAsync();
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show(this, ex.Message, "Connect to ChatGPT", System.Windows.MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
     private void ShowOverview()
     {
         OverviewPage.Visibility = Visibility.Visible;
@@ -240,6 +255,9 @@ public partial class MainWindow : FluentWindow
 
     private async Task RefreshDeviceSelectionAsync(bool showErrors)
     {
+        if (_supervisor.IsSharedGateway)
+            return;
+
         if (_isRefreshingDevices)
             return;
 
@@ -604,6 +622,15 @@ public partial class MainWindow : FluentWindow
 
     private void ApplySupervisorSnapshot(SupervisorSnapshot snapshot)
     {
+        var shared = _supervisor.IsSharedGateway;
+        SharedGatewayButton.Content = _supervisor.IsSharedDevicePaired ? "ChatGPT connection" : "Connect to ChatGPT";
+        ActivateDeviceButton.Visibility = ActivationStatusBadge.Visibility = shared ? Visibility.Collapsed : Visibility.Visible;
+        DefaultDeviceComboBox.IsEnabled = !shared;
+        RefreshDevicesButton.IsEnabled = !shared;
+        if (_toolsNavButton is not null)
+            _toolsNavButton.Visibility = shared ? Visibility.Collapsed : Visibility.Visible;
+        if (_androidNavButton is not null)
+            _androidNavButton.Visibility = shared ? Visibility.Collapsed : Visibility.Visible;
         GatewayStatusText.Text = BuildServiceSummary(snapshot.Gateway, "Online");
         AgentStatusText.Text = BuildServiceSummary(snapshot.Agent, "Connected");
         TunnelStatusText.Text = BuildServiceSummary(snapshot.Tunnel, "Running");
@@ -620,7 +647,9 @@ public partial class MainWindow : FluentWindow
             ? "This computer: preparing…"
             : $"This computer: {snapshot.DeviceId}";
         GatewayUrlText.Text = snapshot.GatewayUrl;
-        TunnelUrlText.Text = !string.IsNullOrWhiteSpace(snapshot.PublicTunnelUrl)
+        TunnelUrlText.Text = shared
+            ? "Not required"
+            : !string.IsNullOrWhiteSpace(snapshot.PublicTunnelUrl)
             ? snapshot.PublicTunnelUrl
             : (snapshot.Tunnel.IsHealthy ? "Active (no public domain)" : "Preparing tunnel…");
         CopyTunnelUrlButton.IsEnabled = !string.IsNullOrWhiteSpace(snapshot.PublicTunnelUrl);
@@ -628,7 +657,7 @@ public partial class MainWindow : FluentWindow
         LogsDirectoryText.Text = snapshot.LogsDirectory;
         LastCheckedText.Text = snapshot.UpdatedAtUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
 
-        if (snapshot.Gateway.IsHealthy && snapshot.Agent.IsHealthy && snapshot.Tunnel.IsHealthy)
+        if (snapshot.Gateway.IsHealthy && snapshot.Agent.IsHealthy && (shared || snapshot.Tunnel.IsHealthy))
         {
             OverallStatusText.Text = "All systems operational";
             ApplyStatusBadge(OverallStatusBorder, OverallStatusDot, OverallStatusText, ManagedServiceState.Running);
@@ -646,6 +675,11 @@ public partial class MainWindow : FluentWindow
         {
             OverallStatusText.Text = "Attention needed";
             ApplyStatusBadge(OverallStatusBorder, OverallStatusDot, OverallStatusText, ManagedServiceState.Error);
+        }
+        else if (shared && !_supervisor.IsSharedDevicePaired)
+        {
+            OverallStatusText.Text = "Pair this computer";
+            ApplyStatusBadge(OverallStatusBorder, OverallStatusDot, OverallStatusText, ManagedServiceState.Stopped);
         }
         else
         {

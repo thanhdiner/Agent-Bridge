@@ -1,8 +1,29 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 64" role="img" aria-label="AgentBridge">
-  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M34 13 18 28l16 15" stroke="#8B6CFF" stroke-width="7"/>
-    <path d="m62 13 16 15-16 15" stroke="#8B6CFF" stroke-width="7"/>
-    <path d="m54 10-12 36" stroke="#8B6CFF" stroke-width="7"/>
-    <path d="M16 54Q48 35 80 54" stroke="#55A6FF" stroke-width="6"/>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 32" fill="none" role="img" aria-label="AgentBridge">
+  <defs>
+    <linearGradient id="ab-grad-pylons" x1="4" y1="2" x2="36" y2="30" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A855F7"/>
+      <stop offset="48%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+    <linearGradient id="ab-grad-deck" x1="2" y1="19.5" x2="38" y2="19.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C084FC"/>
+      <stop offset="50%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#60A5FA"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Architectural A-Frame Suspension Pylon (Agent) -->
+  <path d="M7 27L18.8 4.6C19.3 3.6 20.7 3.6 21.2 4.6L33 27" 
+        stroke="url(#ab-grad-pylons)" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Horizontal Transit Bridge Deck (Bridge) -->
+  <path d="M3 19.5H37" 
+        stroke="url(#ab-grad-deck)" stroke-width="2.6" stroke-linecap="round"/>
+
+  <!-- Structural Arch Foundation under Deck -->
+  <path d="M12.5 27C12.5 22.2 15.8 19 20 19C24.2 19 27.5 22.2 27.5 27" 
+        stroke="url(#ab-grad-pylons)" stroke-width="2.6" stroke-linecap="round"/>
+
+  <!-- Intelligent Core Node (Apex Pulse) -->
+  <circle cx="20" cy="11.5" r="2" fill="#38BDF8"/>
 </svg>

@@ -6,6 +6,7 @@ public sealed class InMemoryAgentConnectionRegistry : IAgentConnectionRegistry
 {
     private readonly ConcurrentDictionary<string, AgentDeviceInfo> _devices = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _connectionToDevice = new();
+    private readonly object _registrationGate = new();
 
     public void Register(
         string deviceId,
@@ -17,28 +18,32 @@ public sealed class InMemoryAgentConnectionRegistry : IAgentConnectionRegistry
         ArgumentException.ThrowIfNullOrWhiteSpace(deviceId);
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionId);
 
-        if (_devices.TryGetValue(deviceId, out var oldDevice))
-        {
-            _connectionToDevice.TryRemove(oldDevice.ConnectionId, out _);
-        }
-
-        _devices[deviceId] = new AgentDeviceInfo(
+        var device = new AgentDeviceInfo(
             deviceId,
             NormalizeDisplayName(displayName),
             connectionId,
             DateTimeOffset.UtcNow,
             NormalizePlatform(platform),
             NormalizeCapabilities(capabilities));
-        _connectionToDevice[connectionId] = deviceId;
+
+        lock (_registrationGate)
+        {
+            if (_devices.TryGetValue(deviceId, out var oldDevice))
+                _connectionToDevice.TryRemove(oldDevice.ConnectionId, out _);
+
+            _connectionToDevice[connectionId] = deviceId;
+            _devices[deviceId] = device;
+        }
     }
 
     public void Unregister(string connectionId)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionId);
 
-        if (_connectionToDevice.TryRemove(connectionId, out var deviceId))
+        lock (_registrationGate)
         {
-            _devices.TryRemove(deviceId, out _);
+            if (_connectionToDevice.TryRemove(connectionId, out var deviceId))
+                _devices.TryRemove(deviceId, out _);
         }
     }
 

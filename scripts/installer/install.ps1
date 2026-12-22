@@ -133,6 +133,14 @@ if (!(Test-Path -LiteralPath $desktopExe -PathType Leaf)) {
     throw "Installed executable is missing: $desktopExe"
 }
 
+$externalInstaller = Join-Path $installDirectory 'install-external-mcp.ps1'
+try {
+    & $externalInstaller
+}
+catch {
+    Write-Warning "Automatic external MCP setup failed: $($_.Exception.Message). To retry, run $externalInstaller."
+}
+
 $programsDirectory = [Environment]::GetFolderPath('Programs')
 $startMenuShortcut = Join-Path $programsDirectory 'AgentBridge.lnk'
 New-Shortcut -ShortcutPath $startMenuShortcut -TargetPath $desktopExe -WorkingDirectory $installDirectory

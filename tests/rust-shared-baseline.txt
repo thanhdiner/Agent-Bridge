@@ -100,6 +100,9 @@ github-mcp.search_repositories
 github-mcp.search_users
 github-mcp.update_issue
 github-mcp.update_pull_request_branch
+hold_extend
+key_down
+key_up
 memory.add_observations
 memory.create_entities
 memory.create_relations
@@ -109,6 +112,8 @@ memory.delete_relations
 memory.open_nodes
 memory.read_graph
 memory.search_nodes
+mouse_down
+mouse_up
 playwright.browser_click
 playwright.browser_close
 playwright.browser_console_messages
@@ -142,6 +147,7 @@ process_list
 process_tree_supervisor
 process_wait
 project_verify
+release_all
 repo_task_checkpoint
 screen_click
 screen_double_click

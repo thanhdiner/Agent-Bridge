@@ -10,8 +10,10 @@ public sealed class ExternalMcpServerSession : IAsyncDisposable
     private readonly ExternalMcpServerOptions _options;
     private readonly ILoggerFactory _loggerFactory;
     private readonly ILogger _logger;
+    private readonly ChromeCdpRelay? _chromeRelay;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private McpClient? _client;
+    private Process? _installedProcess;
     private IReadOnlyList<Tool>? _cachedTools;
     private bool _restartMayNeedPermission;
     private int _consecutiveCatalogFailures;
@@ -21,18 +23,20 @@ public sealed class ExternalMcpServerSession : IAsyncDisposable
         string name,
         ExternalMcpServerOptions options,
         int failureCooldownSeconds,
-        ILoggerFactory loggerFactory)
+        ILoggerFactory loggerFactory,
+        ChromeCdpRelay? chromeRelay = null)
     {
         Name = name;
         _options = options;
         FailureCooldownSeconds = Math.Max(1, failureCooldownSeconds);
         _loggerFactory = loggerFactory;
         _logger = loggerFactory.CreateLogger<ExternalMcpServerSession>();
+        _chromeRelay = chromeRelay;
     }
 
     public string Name { get; }
 
-    public bool InitializeOnStartup => _options.InitializeOnStartup;
+    public bool InitializeOnStartup => _options.InitializeOnStartup || InstalledExternalMcp.Resolve(Name, _options) is not null;
 
     public int FailureCooldownSeconds { get; }
 
@@ -87,13 +91,7 @@ public sealed class ExternalMcpServerSession : IAsyncDisposable
             _restartMayNeedPermission = true;
             _consecutiveCatalogFailures = 0;
             _catalogCooldownUntilUtc = null;
-            if (_client is not null)
-            {
-                await _client.DisposeAsync();
-            }
-
-            _client = null;
-            _cachedTools = null;
+            await CloseClientAsync();
         }
         finally
         {
@@ -172,11 +170,7 @@ public sealed class ExternalMcpServerSession : IAsyncDisposable
         await _gate.WaitAsync();
         try
         {
-            if (_client is not null)
-            {
-                await _client.DisposeAsync();
-                _client = null;
-            }
+            await CloseClientAsync();
         }
         finally
         {
@@ -202,27 +196,42 @@ public sealed class ExternalMcpServerSession : IAsyncDisposable
 
             ValidateConfiguration();
 
+            var installed = InstalledExternalMcp.Resolve(Name, _options);
+            var command = installed?.Command ?? _options.Command;
+            var configuredArguments = installed?.Args ?? _options.Args;
             using var timeout = CreateTimeout(_options.InitializeTimeoutSeconds, cancellationToken);
-            var transport = new StdioClientTransport(
-                new StdioClientTransportOptions
-                {
-                    Name = Name,
-                    Command = _options.Command,
-                    Arguments = _options.Args,
-                    WorkingDirectory = _options.WorkingDirectory,
-                    StandardErrorLines = line => _logger.LogInformation("{ServerName} stderr: {Line}", Name, RedactLine(line))
-                },
-                _loggerFactory);
-
+            var arguments = string.Equals(Name, "chrome-devtools", StringComparison.OrdinalIgnoreCase) && _chromeRelay is not null
+                ? await _chromeRelay.PrepareArgumentsAsync(configuredArguments, timeout.Token)
+                : configuredArguments;
             _logger.LogInformation(
-                "Starting external MCP server {ServerName}: {Command} {Args}. Chrome may ask permission after a reconnect.",
+                "Starting external MCP server {ServerName}: {Command} {Args}.",
                 Name,
-                _options.Command,
-                string.Join(" ", _options.Args));
+                command,
+                string.Join(" ", arguments));
 
-            _client = await McpClient.CreateAsync(transport, loggerFactory: _loggerFactory, cancellationToken: timeout.Token);
-            var tools = await _client.ListToolsAsync(cancellationToken: timeout.Token);
-            _cachedTools = tools.Select(tool => tool.ProtocolTool).ToArray();
+            try
+            {
+                IClientTransport transport = installed is null
+                    ? new StdioClientTransport(
+                        new StdioClientTransportOptions
+                        {
+                            Name = Name,
+                            Command = command,
+                            Arguments = arguments.ToList(),
+                            WorkingDirectory = _options.WorkingDirectory,
+                            StandardErrorLines = LogServerError
+                        },
+                        _loggerFactory)
+                    : StartInstalledProcess(installed, arguments);
+                _client = await McpClient.CreateAsync(transport, loggerFactory: _loggerFactory, cancellationToken: timeout.Token);
+                var tools = await _client.ListToolsAsync(cancellationToken: timeout.Token);
+                _cachedTools = tools.Select(tool => tool.ProtocolTool).ToArray();
+            }
+            catch
+            {
+                await CloseClientAsync();
+                throw;
+            }
 
             _logger.LogInformation("External MCP server {ServerName} initialized with {ToolCount} tools", Name, _cachedTools.Count);
         }
@@ -240,19 +249,81 @@ public sealed class ExternalMcpServerSession : IAsyncDisposable
         try
         {
             _restartMayNeedPermission = true;
-            if (_client is not null)
-            {
-                await _client.DisposeAsync();
-            }
-
-            _client = null;
-            _cachedTools = null;
+            await CloseClientAsync();
         }
         finally
         {
             _gate.Release();
         }
     }
+
+    private StreamClientTransport StartInstalledProcess(InstalledExternalMcp.Launch launch, IReadOnlyList<string> arguments)
+    {
+        // The SDK's stdio process launcher wraps Windows executables in cmd.exe.
+        // Launch installed executables directly so spaces in profile and package paths stay intact.
+        var startInfo = new ProcessStartInfo(launch.Command)
+        {
+            WorkingDirectory = launch.WorkingDirectory ?? Environment.CurrentDirectory,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        foreach (var argument in arguments)
+            startInfo.ArgumentList.Add(argument);
+        foreach (var (key, value) in launch.EnvironmentVariables)
+            startInfo.Environment[key] = value;
+
+        var process = Process.Start(startInfo) ?? throw new IOException($"Could not start MCP server '{Name}'.");
+        _installedProcess = process;
+        process.ErrorDataReceived += (_, eventArgs) =>
+        {
+            if (eventArgs.Data is { } line)
+                LogServerError(line);
+        };
+        process.BeginErrorReadLine();
+        return new StreamClientTransport(process.StandardInput.BaseStream, process.StandardOutput.BaseStream, _loggerFactory);
+    }
+
+    private async Task CloseClientAsync()
+    {
+        var client = _client;
+        var process = _installedProcess;
+        _client = null;
+        _cachedTools = null;
+        _installedProcess = null;
+        try
+        {
+            if (process is not null)
+            {
+                using (process)
+                {
+                    try
+                    {
+                        // EOF lets a stdio server exit and releases the pending read before client disposal.
+                        process.StandardInput.Dispose();
+                        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(1));
+                    }
+                    catch (TimeoutException)
+                    {
+                        if (!process.HasExited)
+                            process.Kill(entireProcessTree: true);
+                        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(3));
+                    }
+                    catch (InvalidOperationException) when (process.HasExited) { }
+                }
+            }
+        }
+        finally
+        {
+            if (client is not null)
+                await client.DisposeAsync();
+        }
+    }
+
+    private void LogServerError(string line) =>
+        _logger.LogInformation("{ServerName} stderr: {Line}", Name, RedactLine(line));
 
     private void ValidateConfiguration()
     {

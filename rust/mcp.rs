@@ -85,9 +85,14 @@ impl ServerHandler for Bridge {
         if tool.name == "screen_right_click" {
             args.insert("button".into(), json!("right"));
         }
+        let owner = self.agent.input.owner();
         let outcome = tokio::select! {
-            _ = context.ct.cancelled() => return Ok(cancelled()),
-            outcome = self.agent.execute(tool, Value::Object(args)) => outcome,
+            biased;
+            _ = context.ct.cancelled() => {
+                if tool.access.desktop() { owner.cancel() }
+                return Ok(cancelled())
+            },
+            outcome = self.agent.execute_granted(tool, Value::Object(args),owner.clone(),self.agent.desktop.then_some(crate::desktop::feedback::Permit{expiry:u64::MAX,screen:true})) => outcome,
         };
         match outcome {
             Ok(mut data) => {
@@ -113,7 +118,12 @@ fn cancelled() -> CallToolResponse {
 }
 
 pub async fn run(agent: Arc<Agent>, external: Arc<external::Host>) -> Result<()> {
-    serve(Bridge { agent, external }).await
+    let result = tokio::select! {
+        r=serve(Bridge { agent:agent.clone(), external })=>r,
+        r=tokio::signal::ctrl_c()=>r.map_err(Into::into),
+    };
+    agent.input.cancel();
+    result
 }
 
 pub async fn serve(server: impl ServerHandler) -> Result<()> {

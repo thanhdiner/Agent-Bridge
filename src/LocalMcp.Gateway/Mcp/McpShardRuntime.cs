@@ -4,6 +4,9 @@ namespace LocalMcp.Gateway.Mcp;
 
 public static class McpShardRuntime
 {
+    public const string CombinedConnection = "All";
+    public const string CombinedEndpoint = "/mcp/all";
+
     private const string AndroidToolPrefix = "android_";
 
     public static IReadOnlyList<Tool> ExportToolsForConnection(
@@ -15,11 +18,11 @@ public static class McpShardRuntime
         var androidConnection = IsAndroidConnection(connection);
         var filteredLocalTools = localTools
             .Where(tool => IsAndroidTool(tool.Name) == androidConnection)
-            .Where(tool => androidConnection || visibilityStore.IsToolEnabledForConnection(tool.Name, connection))
+            .Where(tool => androidConnection || IsEnabled(visibilityStore, tool.Name, connection))
             .OrderBy(tool => tool.Name, StringComparer.OrdinalIgnoreCase);
 
         var filteredExternalTools = (androidConnection ? Array.Empty<Tool>() : externalTools)
-            .Where(tool => visibilityStore.IsToolEnabledForConnection(tool.Name, connection))
+            .Where(tool => IsEnabled(visibilityStore, tool.Name, connection))
             .OrderBy(tool => ResolveExternalNamespace(tool.Name), StringComparer.OrdinalIgnoreCase)
             .ThenBy(tool => ResolveExternalToolName(tool.Name), StringComparer.OrdinalIgnoreCase);
 
@@ -48,7 +51,7 @@ public static class McpShardRuntime
                     : $"Tool '{requestedName}' is available only on the Android MCP endpoint.");
         }
 
-        if (!androidConnection && !visibilityStore.IsToolEnabledForConnection(requestedName, connection))
+        if (!androidConnection && !IsEnabled(visibilityStore, requestedName, connection))
             return Error("TOOL_DISABLED", $"Tool '{requestedName}' is not enabled for AgentBridge connection {connection}.");
 
         if (externalRouter.IsExternalToolName(requestedName))
@@ -73,6 +76,11 @@ public static class McpShardRuntime
 
     private static bool IsAndroidConnection(string? connection) =>
         string.Equals(connection, ToolVisibilityStore.ConnectionAndroidA, StringComparison.Ordinal);
+
+    private static bool IsEnabled(ToolVisibilityStore store, string toolName, string connection) =>
+        string.Equals(connection, CombinedConnection, StringComparison.Ordinal)
+            ? store.IsToolEnabled(toolName)
+            : store.IsToolEnabledForConnection(toolName, connection);
 
     private static bool IsAndroidTool(string? toolName) =>
         toolName?.StartsWith(AndroidToolPrefix, StringComparison.OrdinalIgnoreCase) == true;

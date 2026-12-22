@@ -2,6 +2,10 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using LocalMcp.Gateway.Mcp;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace LocalMcp.IntegrationTests;
 
@@ -42,6 +46,52 @@ public sealed class AndroidMcpEndpointTests : IClassFixture<GatewayHealthFactory
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.EndsWith("/mcp/android/a", JsonDocument.Parse(json).RootElement.GetProperty("resource").GetString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CombinedEndpoint_UsesItsOwnOAuthDiscoveryAndListsBothDesktopShards()
+    {
+        var state = Directory.CreateTempSubdirectory("agentbridge-combined-");
+        try
+        {
+            var visibility = new ToolVisibilityStore(NullLogger<ToolVisibilityStore>.Instance,
+                Path.Combine(state.FullName, "tool-visibility.json"));
+            await visibility.SaveAsync(new ToolVisibilityUpdateRequest
+            {
+                Mode = "custom",
+                ToolAssignments = new Dictionary<string, string>
+                {
+                    ["fs_list"] = ToolVisibilityStore.ConnectionA,
+                    ["workspace_list"] = ToolVisibilityStore.ConnectionB
+                }
+            });
+
+            await using var gateway = _factory.WithWebHostBuilder(builder =>
+            {
+                builder.ConfigureAppConfiguration((_, config) => config.AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Security:AuthenticationEnabled"] = "true",
+                    ["Security:PublicBaseUrl"] = "https://bridge.example"
+                }));
+                builder.ConfigureServices(services => services.AddSingleton(visibility));
+            });
+            using var client = gateway.CreateClient();
+            const string metadataPath = "/.well-known/oauth-protected-resource/mcp/all";
+            using var anonymous = await client.GetAsync("/mcp/all");
+            Assert.Equal(HttpStatusCode.Unauthorized, anonymous.StatusCode);
+            Assert.Contains("https://bridge.example" + metadataPath, Assert.Single(anonymous.Headers.WwwAuthenticate).Parameter);
+            using var metadata = JsonDocument.Parse(await client.GetStringAsync(metadataPath));
+            Assert.Equal("https://bridge.example/mcp/all", metadata.RootElement.GetProperty("resource").GetString());
+
+            var token = _factory.CreateAccessToken();
+            Assert.Equal(["fs_list"], await ListToolsAsync(client, "/mcp/a", token));
+            Assert.Equal(["workspace_list"], await ListToolsAsync(client, "/mcp/b", token));
+            Assert.Equal(["fs_list", "workspace_list"], await ListToolsAsync(client, "/mcp/all", token));
+        }
+        finally
+        {
+            state.Delete(recursive: true);
+        }
     }
 
     private static async Task<IReadOnlyList<string>> ListToolsAsync(HttpClient client, string endpoint, string accessToken)

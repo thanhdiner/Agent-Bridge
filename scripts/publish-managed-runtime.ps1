@@ -8,6 +8,8 @@ param(
 
     [switch]$SelfContained,
 
+    [string]$SharedGatewayUrl = $env:AGENTBRIDGE_SHARED_GATEWAY_URL,
+
     [string]$OutputRoot
 )
 
@@ -37,6 +39,15 @@ if (!$outputRoot.StartsWith($artifactsRootWithSeparator, [System.StringCompariso
 $gatewayOutput = Join-Path $outputRoot 'services\gateway'
 $agentOutput = Join-Path $outputRoot 'services\agent'
 $androidAgentOutput = Join-Path $outputRoot 'services\android-agent'
+
+if (![string]::IsNullOrWhiteSpace($SharedGatewayUrl)) {
+    $gatewayUri = $null
+    if (![Uri]::TryCreate($SharedGatewayUrl.Trim(), [UriKind]::Absolute, [ref]$gatewayUri) -or
+        $gatewayUri.Scheme -ne 'https' -or $gatewayUri.AbsolutePath -ne '/' -or
+        $gatewayUri.UserInfo -or $gatewayUri.Query -or $gatewayUri.Fragment) {
+        throw 'SharedGatewayUrl must be the public HTTPS address of the Gateway, without a path.'
+    }
+}
 
 if (Test-Path -LiteralPath $outputRoot) {
     Remove-Item -LiteralPath $outputRoot -Recurse -Force
@@ -79,6 +90,11 @@ try {
 }
 finally {
     Pop-Location
+}
+
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'installer\install-external-mcp.ps1') -Destination $outputRoot
+if ($gatewayUri) {
+    Set-Content -LiteralPath (Join-Path $outputRoot 'shared-gateway-url.txt') -Value $gatewayUri.GetLeftPart([UriPartial]::Authority) -Encoding utf8
 }
 
 $requiredFiles = @(

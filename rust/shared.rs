@@ -41,8 +41,17 @@ use crate::{
 };
 
 const SCOPES: [&str; 3] = ["files:read", "files:write", "dev:execute"];
+#[path = "shared_images.rs"]
+mod images;
+#[path = "shared_pin.rs"]
+mod pin;
+
+pub(crate) fn pin_ipc(cmd: &str) -> Result<Value> {
+    pin::Service::ipc_call(cmd)
+}
 
 struct Gateway {
+    images: Option<images::Cache>,
     issuer: String,
     resource: String,
     challenge: HeaderValue,
@@ -53,7 +62,98 @@ struct Gateway {
     setup_access: std::path::PathBuf,
 }
 
+const DESKTOP_ONLY: &[&str] = &[
+    "device_list",
+    "device_status",
+    "window_list",
+    "window_focus",
+    "screen_screenshot",
+    "window_screenshot",
+    "screen_click",
+    "screen_double_click",
+    "screen_right_click",
+    "window_click",
+    "screen_scroll",
+    "mouse_down",
+    "mouse_up",
+    "key_down",
+    "key_up",
+    "hold_extend",
+    "release_all",
+    "screen_drag",
+    "window_drag",
+    "ui_type_text",
+    "ui_hotkey",
+];
+
+// Separate opt-in for a single desktop preset. Never derive permissions from a prefix.
+const OWNER_DEV: &[&str] = &[
+    "fs_read",
+    "fs_read_range",
+    "fs_batch_read",
+    "fs_stat",
+    "fs_batch_stat",
+    "fs_list",
+    "fs_tree",
+    "fs_search",
+    "fs_search_context",
+    "fs_write",
+    "fs_patch",
+    "fs_batch_patch",
+    "fs_mkdir",
+    "fs_delete",
+    "fs_rmdir",
+    "fs_copy",
+    "fs_move",
+    "file_dialog_set_path",
+    "powershell_exec",
+    "powershell_exec_visible",
+    "powershell_start",
+    "powershell_status",
+    "powershell_cancel",
+];
+
+fn preset_allows(name: &str, development: bool) -> bool {
+    DESKTOP_ONLY.contains(&name) || (development && OWNER_DEV.contains(&name))
+}
+
 impl Gateway {
+    fn development_enabled(&self, id: &str) -> bool {
+        if !device_id_valid(id) {
+            return false;
+        }
+        let marker = self.setup_access.with_file_name(format!("{id}.owner-dev"));
+        self.desktop_only(id)
+            && self
+                .setup_access
+                .with_file_name(format!("{id}.desktop-only"))
+                .is_file()
+            && (!self.setup_read_only || self.full_access_device().as_deref() == Some(id))
+            && std::fs::symlink_metadata(&marker)
+                .is_ok_and(|m| m.is_file() && m.len() == id.len() as u64)
+            && std::fs::read(marker).is_ok_and(|bytes| bytes == id.as_bytes())
+    }
+
+    // A local operator can toggle the preset without rewriting the pairing store.
+    fn desktop_only(&self, id: &str) -> bool {
+        device_id_valid(id)
+            && self
+                .setup_access
+                .with_file_name(format!("{id}.desktop-only"))
+                .try_exists()
+                .unwrap_or(true)
+    }
+
+    fn restricted_owner(&self, owner: &Owner, id: &str) -> bool {
+        self.desktop_only(id)
+            && self
+                .store
+                .lock()
+                .unwrap()
+                .access(owner, id)
+                .is_some_and(|access| access.is_owner())
+    }
+
     fn full_access_device(&self) -> Option<String> {
         self.setup_read_only
             .then(|| crate::setup::full_access_device(&self.setup_access))
@@ -90,6 +190,15 @@ pub async fn run() -> Result<()> {
     let store = Store::open(&store_path)?;
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let gateway = Arc::new(Gateway {
+        images: if env::var("AGENTBRIDGE_GEMINI_SCREENSHOT_URLS").as_deref() == Ok("1") {
+            match env::var("AGENTBRIDGE_GEMINI_IMAGE_ORIGIN") {
+                Ok(origin) => images::Cache::dedicated(&origin).ok(),
+                Err(env::VarError::NotPresent) => Some(images::Cache::new(&public)),
+                Err(_) => None,
+            }
+        } else {
+            None
+        },
         auth: Auth::new(&issuer, &audience).await?,
         issuer,
         resource,
@@ -100,7 +209,19 @@ pub async fn run() -> Result<()> {
         setup_access: store_path.with_file_name(crate::setup::FULL_ACCESS_FILE),
     });
 
-    let app = app(gateway, &public);
+    let mut app = app(gateway.clone(), &public);
+    if let Ok(id) = env::var("AGENTBRIDGE_PIN_DEVICE") {
+        // Optional PIN setup must never prevent the original Auth0 endpoint from starting.
+        match pin::Service::open(gateway, &public, &id).and_then(|s| {
+            s.panel()?;
+            Ok(s.routes(&public))
+        }) {
+            Ok(routes) => app = app.merge(routes),
+            Err(_) => eprintln!(
+                "PIN OAuth disabled: check pairing, local approval, DPAPI and interactive desktop"
+            ),
+        }
+    }
     if let Some(path) = env::var_os("AGENTBRIDGE_SHARED_READY_FILE") {
         let token = env::var("AGENTBRIDGE_SHARED_READY_TOKEN")?;
         std::fs::write(path, token)?;
@@ -130,7 +251,10 @@ fn oauth_challenge(
     ))?)
 }
 
-fn app(gateway: Arc<Gateway>, public: &url::Url) -> Router {
+fn mcp_service(
+    gateway: Arc<Gateway>,
+    public: &url::Url,
+) -> StreamableHttpService<Bridge, LocalSessionManager> {
     let http = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_json_response(true)
@@ -142,9 +266,14 @@ fn app(gateway: Arc<Gateway>, public: &url::Url) -> Router {
         ])
         .with_allowed_origins(["https://chatgpt.com", "https://chat.openai.com"])
         .with_max_request_body_bytes(1024 * 1024);
-    let state = gateway.clone();
-    let mcp: StreamableHttpService<Bridge, LocalSessionManager> =
-        StreamableHttpService::new(move || Ok(Bridge(state.clone())), Default::default(), http);
+    StreamableHttpService::new(
+        move || Ok(Bridge(gateway.clone())),
+        Default::default(),
+        http,
+    )
+}
+fn app(gateway: Arc<Gateway>, public: &url::Url) -> Router {
+    let mcp = mcp_service(gateway.clone(), public);
     let mcp_route =
         Router::new()
             .route_service("/mcp", mcp)
@@ -152,7 +281,11 @@ fn app(gateway: Arc<Gateway>, public: &url::Url) -> Router {
                 gateway.clone(),
                 require_oauth,
             ));
-    Router::new()
+    let mut routes = Router::new();
+    if gateway.images.is_some() {
+        routes = routes.route("/capture/{token}", get(images::fetch));
+    }
+    routes
         .route("/healthz", get(health))
         .route("/.well-known/oauth-protected-resource", get(metadata))
         .route("/.well-known/oauth-protected-resource/mcp", get(metadata))
@@ -193,7 +326,8 @@ async fn require_oauth(
 ) -> Response {
     let mut response = if let Some(token) = bearer(request.headers()) {
         match gateway.auth.verify(token).await {
-            Ok(claims) if claims.owner().is_some() => {
+            Ok(mut claims) if claims.owner().is_some() => {
+                claims.capture_session = crate::tools::sha256(token.as_bytes());
                 request.headers_mut().remove(header::AUTHORIZATION);
                 request.extensions_mut().insert(claims);
                 next.run(request).await
@@ -375,15 +509,25 @@ async fn device_status(
     let Some(token) = device_token(&headers, &device.device_id) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    if !gateway
-        .store
-        .lock()
-        .unwrap()
-        .authenticates(&device.device_id, &token)
-    {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    Json(json!({"online":gateway.agents.online(&device.device_id)})).into_response()
+    let account = {
+        let store = gateway.store.lock().unwrap();
+        let Some(paired) = store.authenticated_device(&device.device_id, &token) else {
+            return StatusCode::UNAUTHORIZED.into_response();
+        };
+        json!({
+            "issuer": paired.owner.issuer,
+            "subject": paired.owner.subject,
+            "email": paired.owner_email,
+        })
+    };
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "online": gateway.agents.online(&device.device_id),
+            "account": account,
+        })),
+    )
+        .into_response()
 }
 
 async fn device_catalog(
@@ -404,6 +548,11 @@ async fn device_catalog(
     }
     let (online, mut external) = gateway.agents.catalog(&device.device_id);
     let mut built_in: Vec<_> = built_in_tool_names().collect();
+    if gateway.desktop_only(&device.device_id) {
+        let development = gateway.development_enabled(&device.device_id);
+        built_in.retain(|name| preset_allows(name, development));
+        external.clear();
+    }
     if gateway.setup_read_only && gateway.full_access_device().as_deref() != Some(&device.device_id)
     {
         built_in.retain(|name| *name == "fs_read");
@@ -549,11 +698,47 @@ pub fn built_in_tool_names() -> impl Iterator<Item = &'static str> {
         .chain(TOOLS.iter().map(|tool| tool.name))
 }
 
+#[cfg(feature = "dev-live-preview")]
+const PREVIEW: &str = "ui://agentbridge-dev/window-preview-v1.html";
+#[cfg(feature = "dev-live-preview")]
+const PREVIEW_MIME: &str = "text/html;profile=mcp-app";
+
 impl ServerHandler for Bridge {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
-            Implementation::new("AgentBridge Rust Shared", env!("CARGO_PKG_VERSION")),
-        )
+        let capabilities = ServerCapabilities::builder().enable_tools();
+        #[cfg(feature = "dev-live-preview")]
+        let capabilities = capabilities.enable_resources();
+        ServerConfig::new(capabilities.build()).with_server_info(Implementation::new(
+            "AgentBridge Rust Shared",
+            env!("CARGO_PKG_VERSION"),
+        ))
+    }
+
+    #[cfg(feature = "dev-live-preview")]
+    async fn list_resources(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::ListResourcesResult, ErrorData> {
+        Ok(rmcp::model::ListResourcesResult::with_all_items(vec![
+            rmcp::model::Resource::new(PREVIEW, "Window preview").with_mime_type(PREVIEW_MIME),
+        ]))
+    }
+
+    #[cfg(feature = "dev-live-preview")]
+    async fn read_resource(
+        &self,
+        request: rmcp::model::ReadResourceRequestParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::ReadResourceResponse, ErrorData> {
+        if request.uri != PREVIEW {
+            return Err(ErrorData::resource_not_found("Unknown preview", None));
+        }
+        Ok(rmcp::model::ReadResourceResult::new(vec![
+            rmcp::model::ResourceContents::text(include_str!("window_preview.html"), PREVIEW)
+                .with_mime_type(PREVIEW_MIME),
+        ])
+        .into())
     }
 
     async fn list_tools(
@@ -575,6 +760,12 @@ impl ServerHandler for Bridge {
                 let mut role = None;
                 let mut sample = false;
                 for device in store.devices(owner) {
+                    if claims
+                        .and_then(|c| c.pin_device.as_ref())
+                        .is_some_and(|id| *id != device.device_id)
+                    {
+                        continue;
+                    }
                     if let Some(access) = device.access(owner) {
                         if !setup || full.as_deref() == Some(&device.device_id) {
                             owns |= access.is_owner();
@@ -608,7 +799,20 @@ impl ServerHandler for Bridge {
                         "deviceId".into(),
                         json!({"type":"string","description":"Optional paired Windows device ID."}),
                     );
-                Tool::new(tool.name, tool.description, schema).with_annotations(
+                if tool.access==Access::DesktopWrite {
+                    schema["properties"]["inputSession"]=json!({"type":"string","format":"uuid","description":"Opaque token returned by the first down. Reuse it for subsequent input calls on this device."});
+                    if tool.hold() && !matches!(tool.name,"mouse_down"|"key_down"){
+                        schema["required"].as_array_mut().unwrap().push(json!("inputSession"));
+                    }
+                }
+                let definition = Tool::new(tool.name, tool.description, schema);
+                #[cfg(feature = "dev-live-preview")]
+                let definition = if tool.name=="window_screenshot" {
+                    definition.with_meta(rmcp::model::MetaObject(
+                        json!({"ui":{"resourceUri":PREVIEW},"openai/outputTemplate":PREVIEW,
+                            "openai/widgetAccessible":true}).as_object().unwrap().clone()))
+                } else { definition };
+                definition.with_annotations(
                     ToolAnnotations::new()
                         .read_only(tool.access.read_only())
                         .destructive(
@@ -655,7 +859,14 @@ impl ServerHandler for Bridge {
             )
         });
         let mut tools: Vec<_> = devices.chain(sharing).chain(native).collect();
-        if let Some(owner) = owner.filter(|_| dev && (!setup || role.is_some())) {
+        if let Some((o, c, id)) = owner
+            .as_ref()
+            .zip(claims)
+            .and_then(|(o, c)| self.preset_device(o, c).map(|id| (o, c, id)))
+        {
+            let development = self.development_allowed(o, &id, c);
+            tools.retain(|tool| preset_allows(tool.name.as_ref(), development));
+        } else if let Some(owner) = owner.filter(|_| dev && (!setup || role.is_some())) {
             tools.extend(self.external_tools(&owner));
         } else {
             log_access("external_catalog_requires_dev_scope");
@@ -678,6 +889,31 @@ impl ServerHandler for Bridge {
             .into());
         };
         let mut args = request.arguments.unwrap_or_default();
+        if let Some(id) = &claims.pin_device {
+            if args
+                .get("deviceId")
+                .is_some_and(|value| value.as_str() != Some(id.as_str()))
+                || !self.0.restricted_owner(&owner, id)
+            {
+                return Ok(error(
+                    "FORBIDDEN",
+                    "PIN access is restricted to the approved desktop.",
+                )
+                .into());
+            }
+            if request.name != "device_list" {
+                args.insert("deviceId".into(), json!(id));
+            }
+        }
+        let preset = self.preset_device(&owner, claims);
+        if !DESKTOP_ONLY.contains(&request.name.as_ref())
+            && preset.as_ref().is_some_and(|id| {
+                !OWNER_DEV.contains(&request.name.as_ref())
+                    || !self.development_allowed(&owner, id, claims)
+            })
+        {
+            return Ok(error("FORBIDDEN", "Tool disabled by desktop-only configuration.").into());
+        }
         let setup = self.0.setup_read_only;
         let full = self.0.full_access_device();
         let dev = claims.allows("dev:execute");
@@ -743,7 +979,13 @@ impl ServerHandler for Bridge {
                 return Ok(error("FORBIDDEN", "Access denied. Required scope: dev:execute").into());
             }
             return Ok(self
-                .device_call(&owner, &request.name, &args, !onboarding_tool && !dev)
+                .device_call(
+                    &owner,
+                    &request.name,
+                    &args,
+                    !onboarding_tool && !dev,
+                    claims,
+                )
                 .into());
         }
         if ACCESS_TOOLS.iter().any(|entry| entry.0 == request.name) {
@@ -804,13 +1046,43 @@ impl ServerHandler for Bridge {
         if requested.as_ref().is_some_and(|value| !value.is_string()) {
             return Ok(error("INVALID_REQUEST", "deviceId must be a string.").into());
         }
+        // HTTP is stateless. The capability separates concurrent clients even
+        // when they share an OAuth subject. Only a digest travels to the agent.
+        let input = if tool.access == Access::DesktopWrite {
+            match args.remove("inputSession") {
+                Some(value) => match value.as_str().and_then(|v| Uuid::parse_str(v).ok()) {
+                    Some(token) => Some(token),
+                    None => return Ok(error("INVALID_REQUEST", "Invalid inputSession").into()),
+                },
+                None if matches!(tool.name, "key_down" | "mouse_down") => Some(Uuid::new_v4()),
+                None if tool.hold() => {
+                    return Ok(error("INVALID_REQUEST", "Missing inputSession").into());
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         if let Err(failure) = tool.validate_local(&args) {
             return Ok(CallToolResult::structured_error(json!(failure)).into());
         }
+        let capture_candidate = crate::desktop::feedback::supported(tool.command)
+            && args.get("autoScreenshot").is_none_or(|v| v != "off")
+            && (args.contains_key("autoScreenshot")
+                || !args.contains_key("expectedHitWindowHandle"));
         let id = match self.select(&owner, requested.as_ref().and_then(Value::as_str)) {
             Ok(id) => id,
             Err((code, message)) => return Ok(error(code, message).into()),
         };
+        let extended = !DESKTOP_ONLY.contains(&tool.name)
+            && (preset.is_some() || self.0.restricted_owner(&owner, &id));
+        if extended
+            && (!OWNER_DEV.contains(&tool.name)
+                || preset.as_ref().is_some_and(|selected| *selected != id)
+                || !self.development_allowed(&owner, &id, claims))
+        {
+            return Ok(error("FORBIDDEN", "Tool disabled on this device.").into());
+        }
         let sample =
             crate::setup::permits_sample(tool.command, args.get("path").and_then(Value::as_str));
         if setup && !sample && full.as_deref() != Some(&id) {
@@ -827,6 +1099,79 @@ impl ServerHandler for Bridge {
             )
             .into());
         };
+        let gateway = Arc::downgrade(&self.0);
+        let target = id.clone();
+        let caller = owner.clone();
+        let live = claims.capture_live.clone();
+        let expiry = claims.exp;
+        let authorize: Box<dyn Fn() -> bool + Send> = Box::new(move || {
+            authorize()
+                && (!extended
+                    || (expiry > jsonwebtoken::get_current_timestamp()
+                        && live.as_ref().is_none_or(|valid| valid())
+                        && gateway.upgrade().is_some_and(|g| {
+                            g.development_enabled(&target) && g.restricted_owner(&caller, &target)
+                        })))
+        });
+        let capture = (capture_candidate && claims.allows(scope_for(Access::DesktopRead)))
+            .then(|| self.dispatch_authorization(&owner, &id, Access::DesktopRead, true))
+            .flatten();
+        if capture_candidate && args.contains_key("autoScreenshot") && capture.is_none() {
+            return Ok(error("FORBIDDEN", "Screenshot access required on this device.").into());
+        }
+        let can_capture = capture.is_some();
+        let image_grant = self.0.images.as_ref().and_then(|cache| {
+            if !(can_capture || matches!(tool.name, "screen_screenshot" | "window_screenshot"))
+                || !claims.allows(scope_for(Access::DesktopRead))
+                || !cache.accepts(context.extensions.get::<Parts>()?)
+            {
+                return None;
+            }
+            // Snapshot the exact grant before the worker runs. Never authorize
+            // an old screenshot using a newly issued grant.
+            let read = self.dispatch_authorization(&owner, &id, Access::DesktopRead, true)?;
+            let live = claims.capture_live.clone();
+            Some((
+                cache,
+                Box::new(move || read() && live.as_ref().is_none_or(|f| f())),
+            ))
+        });
+        // Only the owner may switch implicit Auto from a window to the virtual desktop.
+        // screen_screenshot uses the same DesktopRead scope and device grant.
+        let screen_allowed = can_capture
+            && !args.contains_key("autoScreenshot")
+            && self
+                .0
+                .store
+                .lock()
+                .unwrap()
+                .access(&owner, &id)
+                .is_some_and(|a| a.is_owner());
+        if screen_allowed {
+            args.insert("screenCaptureGranted".into(), json!(true));
+        }
+        let authorize: Box<dyn Fn() -> bool + Send> = if let Some(read) = capture {
+            let live = claims.capture_live.clone();
+            let expiry = claims.exp;
+            args.insert("captureExpiry".into(), json!(expiry));
+            if input.is_none() {
+                let key = crate::tools::sha256(
+                    json!(["capture", owner, id, claims.capture_session])
+                        .to_string()
+                        .as_bytes(),
+                );
+                args.insert("inputOwner".into(), json!(key));
+                args.insert("inputExpiry".into(), json!(expiry));
+            }
+            Box::new(move || {
+                authorize()
+                    && read()
+                    && expiry > jsonwebtoken::get_current_timestamp()
+                    && live.as_ref().is_none_or(|check| check())
+            })
+        } else {
+            authorize
+        };
         if tool.name == "screen_double_click" {
             args.insert("clickCount".into(), json!(2));
         }
@@ -834,12 +1179,37 @@ impl ServerHandler for Bridge {
             args.insert("button".into(), json!("right"));
         }
         args.insert("commandId".into(), json!(Uuid::new_v4().to_string()));
+        if let Some(token) = input {
+            let digest =
+                crate::tools::sha256(json!([owner, id, token.to_string()]).to_string().as_bytes());
+            args.insert("inputOwner".into(), json!(digest));
+            args.insert("inputExpiry".into(), json!(claims.exp));
+        }
         args.insert("commandType".into(), json!(tool.command));
         args.insert("deviceId".into(), json!(&id));
         let result = tokio::select! {
             _ = context.ct.cancelled() => error("COMMAND_CANCELLED","MCP client cancelled the call."),
             result = self.0.agents.invoke_checked(&id, Value::Object(args), None, Some(authorize)) => match result {
-                Ok(response) if response["success"] == true => success(response["data"].clone()),
+                Ok(response) if response["success"] == true => {
+                    let mut data=response["data"].clone();
+                    if crate::desktop::feedback::supported(tool.command) && data.get("pngBase64").is_some()
+                        && (!can_capture || (data["feedback"]["mode"]=="screen" && (!screen_allowed
+                            || !self.0.store.lock().unwrap().access(&owner,&id).is_some_and(|a|a.is_owner())))
+                        || claims.exp<=jsonwebtoken::get_current_timestamp()
+                        || claims.capture_live.as_ref().is_some_and(|f|!f())
+                        || self.dispatch_authorization(&owner,&id,Access::DesktopRead,true).is_none()) {
+                        data.as_object_mut().unwrap().remove("pngBase64");
+                        data["feedback"]=json!({"status":"skipped","code":"CAPTURE_ACCESS_EXPIRED"});
+                    }
+                    #[cfg(feature="dev-live-preview")]
+                    if tool.name=="window_screenshot" { data["deviceId"]=json!(&id); }
+                    if tool.hold() && let Some(token)=input{data["inputSession"]=json!(token.to_string());}
+                    let mut result = success(data);
+                    if let Some((cache, allowed)) = image_grant {
+                        cache.attach(&mut result, claims.exp, allowed);
+                    }
+                    result
+                },
                 Ok(response) => CallToolResult::structured_error(response.get("error").cloned().unwrap_or_default()),
                 Err(error_value) => error("DEVICE_UNAVAILABLE",error_value.to_string()),
             },
@@ -863,7 +1233,7 @@ impl Bridge {
         id: &str,
         access: Access,
         require_full: bool,
-    ) -> Option<Box<dyn FnOnce() -> bool + Send>> {
+    ) -> Option<Box<dyn Fn() -> bool + Send + Sync>> {
         if require_full
             && self.0.setup_read_only
             && self.0.full_access_device().as_deref() != Some(id)
@@ -888,11 +1258,40 @@ impl Bridge {
         }))
     }
 
+    fn development_allowed(&self, owner: &Owner, id: &str, claims: &Claims) -> bool {
+        self.0.restricted_owner(owner, id)
+            && self.0.development_enabled(id)
+            && (claims.pin_device.is_none()
+                || (claims.pin_device.as_deref() == Some(id)
+                    && SCOPES.iter().all(|scope| claims.allows(scope))))
+    }
+
+    fn preset_device(&self, owner: &Owner, claims: &Claims) -> Option<String> {
+        if let Some(id) = &claims.pin_device {
+            return Some(id.clone());
+        }
+        if let Ok(id) = self.select(owner, None) {
+            return self.0.restricted_owner(owner, &id).then_some(id);
+        }
+        // Keep the same catalog when the only paired agent goes offline.
+        let store = self.0.store.lock().unwrap();
+        let mut devices = store.devices(owner);
+        let device = devices.next()?;
+        (device.owner == *owner
+            && devices.next().is_none()
+            && self.0.desktop_only(&device.device_id))
+        .then(|| device.device_id.clone())
+    }
+
     fn external_tools(&self, owner: &Owner) -> Vec<Tool> {
         let default = self.select(owner, None).ok();
         let full = self.0.full_access_device();
-        let allowed_device = |id: &str| !self.0.setup_read_only || full.as_deref() == Some(id);
         let store = self.0.store.lock().unwrap();
+        let allowed_device = |id: &str| {
+            (!self.0.setup_read_only || full.as_deref() == Some(id))
+                && !(self.0.desktop_only(id)
+                    && store.access(owner, id).is_some_and(|a| a.is_owner()))
+        };
         let mut tools = BTreeMap::<_, Option<Tool>>::new();
         // Seed the selected device's contracts. Other devices may add names, but
         // may not replace the selected definition with a conflicting schema.
@@ -952,6 +1351,9 @@ impl Bridge {
             Ok(id) => id,
             Err((code, message)) => return error(code, message),
         };
+        if self.0.restricted_owner(owner, &id) {
+            return error("FORBIDDEN", "External tools disabled on this device.");
+        }
         let Some(authorize) = self.dispatch_authorization(owner, &id, Access::DevWrite, true)
         else {
             return error(
@@ -1103,6 +1505,7 @@ impl Bridge {
         tool: &str,
         args: &Map<String, Value>,
         delegated_only: bool,
+        claims: &Claims,
     ) -> CallToolResult {
         let mut store = self.0.store.lock().unwrap();
         match tool {
@@ -1110,6 +1513,12 @@ impl Bridge {
                 let preferred = store.preferred(owner);
                 let devices = store
                     .devices(owner)
+                    .filter(|device| {
+                        claims
+                            .pin_device
+                            .as_ref()
+                            .is_none_or(|id| *id == device.device_id)
+                    })
                     .filter_map(|device| {
                         let access = device.access(owner)?;
                         if delegated_only && access.is_owner() {
@@ -1134,7 +1543,7 @@ impl Bridge {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|code| valid_hex(code, 16))
-                    .and_then(|code| store.claim(owner, code));
+                    .and_then(|code| store.claim(owner, code, claims.verified_email()));
                 match confirmation {
                     Some(code) => message(format!(
                         "Enter this confirmation code in AgentBridge Desktop: {code}"
@@ -1236,7 +1645,7 @@ impl Bridge {
     }
 }
 
-fn success(mut data: Value) -> CallToolResult {
+pub(crate) fn success(mut data: Value) -> CallToolResult {
     let image = data
         .as_object_mut()
         .and_then(|object| object.remove("pngBase64"));
@@ -1278,6 +1687,9 @@ mod tests {
     use super::*;
 
     type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+    pub(super) mod gemini {
+        include!("shared_images_tests.rs");
+    }
     const PROTOCOL: &str = "2025-11-25";
 
     struct TestGateway {
@@ -1310,12 +1722,22 @@ mod tests {
             store_dir: Arc<tempfile::TempDir>,
             setup_read_only: bool,
         ) -> Result<Self> {
+            Self::configured(issuer, store_dir, setup_read_only, false).await
+        }
+
+        async fn configured(
+            issuer: &Issuer,
+            store_dir: Arc<tempfile::TempDir>,
+            setup_read_only: bool,
+            images_enabled: bool,
+        ) -> Result<Self> {
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let base = format!("http://{}", listener.local_addr()?);
             let public = https_origin("https://agentbridge.test/")?;
             let resource = public.join("mcp")?.to_string();
             let challenge = oauth_challenge(&public, &resource, setup_read_only)?;
             let state = Arc::new(Gateway {
+                images: images_enabled.then(|| images::Cache::new(&public)),
                 issuer: issuer.url().into(),
                 resource,
                 challenge,
@@ -1380,7 +1802,15 @@ mod tests {
             id: &str,
             credential: &str,
         ) -> Result<Socket, tokio_tungstenite::tungstenite::Error> {
-            let address = self.base.replacen("http://", "ws://", 1);
+            Self::connect(&self.base, id, credential).await
+        }
+
+        async fn connect(
+            base: &str,
+            id: &str,
+            credential: &str,
+        ) -> Result<Socket, tokio_tungstenite::tungstenite::Error> {
+            let address = base.replacen("http://", "ws://", 1);
             let mut request =
                 format!("{address}/hubs/agent?deviceId={id}").into_client_request()?;
             request.headers_mut().insert(
@@ -1590,7 +2020,7 @@ mod tests {
             include_str!("../tests/rust-shared-baseline.txt")
                 .lines()
                 .collect();
-        assert_eq!(baseline.len(), 181);
+        assert_eq!(baseline.len(), 187);
         assert_eq!(
             tools.len(),
             87,
@@ -1627,7 +2057,7 @@ mod tests {
             .filter_map(|tool| tool["name"].as_str())
             .collect();
         assert_eq!(actual, baseline);
-        eprintln!("Shared tools/list definitions matched 181 baseline names");
+        eprintln!("Shared tools/list definitions matched 187 baseline names");
 
         for (tool, args) in [
             ("chrome-devtools.list_pages", json!({})),
@@ -1670,6 +2100,57 @@ mod tests {
             assert_ne!(reply?["isError"], true, "{tool}");
             eprintln!("{tool}: OK");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shared_input_sessions_are_private_and_scoped() -> Result<()> {
+        let issuer = Issuer::start().await?;
+        let gateway = TestGateway::start(&issuer).await?;
+        let mcp = Mcp::open(&gateway, issuer.token("owner", "original")?).await?;
+        let credential = "a".repeat(64);
+        let id = gateway.pair(&mcp, "input fixture", &credential).await?;
+        let mut socket = gateway.agent(&id, &credential, json!([])).await?;
+        let catalog = mcp.list().await?;
+        for tool in TOOLS.iter().filter(|t| t.hold()) {
+            assert!(listed(&catalog, tool.name).is_some());
+        }
+        assert_eq!(
+            mcp.call("release_all", json!({"deviceId":id})).await?["structuredContent"]["code"],
+            "INVALID_REQUEST"
+        );
+        let mut tokens = vec![];
+        let mut owners = vec![];
+        for i in 0..3 {
+            let (name, args) = if i == 2 {
+                (
+                    "release_all",
+                    json!({"deviceId":id,"inputSession":tokens[0]}),
+                )
+            } else {
+                (
+                    "key_down",
+                    json!({"deviceId":id,"key":"F24","expectedForegroundWindowHandle":"0x1234"}),
+                )
+            };
+            let (reply, dispatch) = tokio::join!(mcp.call(name, args), async {
+                let frame = next(&mut socket).await?;
+                let cmd = &frame["arguments"][0];
+                assert!(cmd.get("inputSession").is_none());
+                owners.push(cmd["inputOwner"].as_str().unwrap().to_owned());
+                send(&mut socket,json!({"type":1,"target":"SubmitResult","arguments":[{"commandId":cmd["commandId"],"success":true,"data":{}}]})).await
+            });
+            dispatch?;
+            tokens.push(
+                reply?["structuredContent"]["inputSession"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+        }
+        assert_ne!(owners[0], owners[1]);
+        assert_eq!(owners[0], owners[2]);
+        assert_eq!(tokens[0], tokens[2]);
         Ok(())
     }
 
@@ -1928,6 +2409,240 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn owner_dev_catalog_is_device_and_scope_bound() -> Result<()> {
+        let issuer = Issuer::start().await?;
+        let gateway = TestGateway::start(&issuer).await?;
+        let all = json!({"scope":"files:read files:write dev:execute"});
+        let owner = Mcp::open(
+            &gateway,
+            issuer.token_with("owner", "original", all.clone())?,
+        )
+        .await?;
+        let member = Mcp::open(&gateway, issuer.token_with("member", "original", all)?).await?;
+        let token = "b".repeat(64);
+        let id = gateway.pair(&owner, "sandbox", &token).await?;
+        let mut socket = gateway.agent(&id, &token, json!([])).await?;
+        grant_access(&owner, &member, &id, "read", "member").await?;
+        let delegated = member.list().await?;
+        let dir = gateway.store_dir.path();
+        let marker = dir.join(format!("{id}.owner-dev"));
+        std::fs::write(dir.join(format!("{id}.desktop-only")), "")?;
+        std::fs::write(&marker, "wrong")?;
+        assert_eq!(owner.list().await?["tools"].as_array().unwrap().len(), 21);
+        std::fs::write(&marker, &id)?;
+        let catalog = owner.list().await?;
+        assert_eq!(catalog["tools"].as_array().unwrap().len(), 44);
+        for name in DESKTOP_ONLY.iter().chain(OWNER_DEV) {
+            assert!(listed(&catalog, name).is_some(), "{name}");
+        }
+        assert_eq!(delegated, member.list().await?);
+        assert!(listed(&delegated, "powershell_exec").is_none());
+        assert_eq!(
+            member
+                .call(
+                    "powershell_status",
+                    json!({"sessionId":Uuid::new_v4().to_string()})
+                )
+                .await?["structuredContent"]["code"],
+            "FORBIDDEN"
+        );
+        let limited = Mcp::open(
+            &gateway,
+            issuer.token_with("owner", "original", json!({"scope":"files:read"}))?,
+        )
+        .await?;
+        let minimal = limited.list().await?;
+        assert!(listed(&minimal, "fs_stat").is_some());
+        for name in [
+            "fs_write",
+            "powershell_exec",
+            "file_dialog_set_path",
+            "git_status",
+        ] {
+            assert!(listed(&minimal, name).is_none());
+            assert_eq!(
+                limited.call(name, json!({})).await?["structuredContent"]["code"],
+                "FORBIDDEN"
+            );
+        }
+        let (result, sent) = tokio::join!(
+            owner.call("fs_stat", json!({"path":"C:/sandbox/synthetic.txt"})),
+            complete_native(&mut socket, &id, "StatCommand")
+        );
+        sent?;
+        assert_eq!(result?["structuredContent"]["deviceId"], id);
+        std::fs::remove_file(marker)?;
+        assert_eq!(
+            owner.call("fs_stat", json!({})).await?["structuredContent"]["code"],
+            "FORBIDDEN"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn desktop_only_catalog_reload() -> Result<()> {
+        let issuer = Issuer::start().await?;
+        let gateway = TestGateway::start(&issuer).await?;
+        let mcp = Mcp::open(&gateway, issuer.token("owner", "original")?).await?;
+        let token = "a".repeat(64);
+        let id = gateway.pair(&mcp, "first", &token).await?;
+        let mut socket = gateway
+            .agent(&id, &token, json!([definition("fetch-mcp.fetch", "url")]))
+            .await?;
+        let marker = gateway.store_dir.path().join(format!("{id}.desktop-only"));
+        assert!(listed(&mcp.list().await?, "fetch-mcp.fetch").is_some());
+        std::fs::write(&marker, "")?;
+        let catalog = mcp.list().await?;
+        assert_eq!(DESKTOP_ONLY.len(), 21);
+        for name in [
+            "screen_click",
+            "screen_right_click",
+            "screen_double_click",
+            "window_click",
+            "screen_scroll",
+            "window_focus",
+            "screen_drag",
+            "window_drag",
+            "ui_type_text",
+            "ui_hotkey",
+        ] {
+            let schema = &listed(&catalog, name).unwrap()["inputSchema"];
+            let option = &schema["properties"]["autoScreenshot"];
+            assert_eq!(option["default"], "off");
+            assert_eq!(
+                option["enum"],
+                json!(["off", "window", "adaptive", "sheet"])
+            );
+            assert!(
+                !schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("autoScreenshot"))
+            );
+        }
+        #[cfg(feature = "dev-live-preview")]
+        {
+            let uri = &listed(&catalog, "window_screenshot").unwrap()["_meta"]["ui"]["resourceUri"];
+            assert_eq!(uri, PREVIEW);
+            let ui = mcp.rpc("resources/read", json!({"uri":uri})).await?;
+            assert_eq!(ui["contents"][0]["mimeType"], PREVIEW_MIME);
+        }
+        assert_eq!(
+            catalog["tools"].as_array().unwrap().len(),
+            DESKTOP_ONLY.len()
+        );
+        for name in DESKTOP_ONLY {
+            assert!(listed(&catalog, name).is_some(), "{name}");
+        }
+        let denied = Mcp::open(
+            &gateway,
+            issuer.token_with("owner", "original", json!({"scope":"files:read"}))?,
+        )
+        .await?;
+        let request = json!({"windowHandle":"0x123","autoScreenshot":"window"});
+        assert_eq!(
+            denied.call("window_focus", request.clone()).await?["structuredContent"]["code"],
+            "FORBIDDEN"
+        );
+        let (reply, sent) = tokio::join!(mcp.call("window_focus", request), async {
+            let cmd = next(&mut socket).await?;
+            let args = &cmd["arguments"][0];
+            assert_eq!(args["commandType"], "WindowFocusCommand");
+            assert_eq!(args["autoScreenshot"], "window");
+            assert_eq!(args["deviceId"], id);
+            send(
+                &mut socket,
+                json!({"type":1,"target":"SubmitResult","arguments":[{
+                    "commandId":args["commandId"],"success":true,"data":{
+                        "isForeground":true,"pngBase64":"AQID","feedback":{"status":"captured"}
+                    }
+                }]}),
+            )
+            .await
+        });
+        sent?;
+        let response = reply?;
+        assert_eq!(response["structuredContent"]["isForeground"], true);
+        assert_eq!(response["content"][1]["type"], "image");
+        assert_eq!(response["content"][1]["data"], "AQID");
+        assert!(response["structuredContent"].get("pngBase64").is_none());
+        for off in [false, true] {
+            let mut args = json!({"windowHandle":"0x123"});
+            if off {
+                args["autoScreenshot"] = json!("off");
+            }
+            let (reply, sent) = tokio::join!(mcp.call("window_focus", args), async {
+                let cmd = next(&mut socket).await?;
+                let args = &cmd["arguments"][0];
+                assert_eq!(args["captureExpiry"].is_u64(), !off);
+                assert_eq!(args["screenCaptureGranted"] == true, !off);
+                assert_eq!(args["inputOwner"].is_string(), !off);
+                assert_eq!(args.get("autoScreenshot").is_some(), off);
+                send(&mut socket,json!({"type":1,"target":"SubmitResult","arguments":[{
+                    "commandId":args["commandId"],"success":true,"data":{"isForeground":true,"pngBase64":"AQID"}
+                }]})).await
+            });
+            sent?;
+            let reply = reply?;
+            assert_eq!(
+                reply["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c["type"] == "image"),
+                !off
+            );
+        }
+        for name in ["fs_read", "fetch-mcp.fetch", "device_unpair"] {
+            assert_eq!(
+                mcp.call(name, json!({})).await?["structuredContent"]["code"],
+                "FORBIDDEN"
+            );
+        }
+        std::fs::remove_file(marker)?;
+        assert!(listed(&mcp.list().await?, "fs_read").is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn feedback_preserves_action_and_sends_image_once() {
+        let reply = serde_json::to_value(success(
+            json!({"clicked":true,"pngBase64":"AQID","feedback":{"status":"captured"}}),
+        ))
+        .unwrap();
+        assert_eq!(reply["structuredContent"]["clicked"], true);
+        assert!(reply["structuredContent"].get("pngBase64").is_none());
+        assert!(
+            !reply["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("AQID")
+        );
+        assert_eq!(reply["content"][1]["type"], "image");
+        assert_eq!(reply["content"][1]["mimeType"], "image/png");
+        assert_eq!(reply["content"][1]["data"], "AQID");
+        assert_eq!(reply["content"].as_array().unwrap().len(), 2);
+        let tool = TOOLS.iter().find(|t| t.name == "ui_hotkey").unwrap();
+        for bad in [json!("all"), json!(true), json!(null), json!(1)] {
+            assert!(
+                tool.validate_local(
+                    json!({"windowHandle":"0x12","keys":"A","autoScreenshot":bad})
+                        .as_object()
+                        .unwrap()
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(
+            TOOLS
+                .iter()
+                .filter(|t| t.schema()["properties"].get("autoScreenshot").is_some())
+                .count(),
+            10
+        );
+    }
+
+    #[tokio::test]
     async fn shared_catalog_and_dispatch_agree_for_two_devices_with_different_contracts()
     -> Result<()> {
         let issuer = Issuer::start().await?;
@@ -2036,7 +2751,7 @@ mod tests {
     -> Result<()> {
         let issuer = Issuer::start().await?;
         let gateway = TestGateway::start(&issuer).await?;
-        let email = json!({"email":"same-address@example.test"});
+        let email = json!({"email":"same-address@example.test","email_verified":true});
         let owner = Mcp::open(
             &gateway,
             issuer.token_with("google-oauth2|owner", "original", email.clone())?,
@@ -2049,6 +2764,24 @@ mod tests {
         .await?;
         let credential = "a".repeat(64);
         let id = gateway.pair(&owner, "DINER", &credential).await?;
+        let paired_status = gateway
+            .device_get("self", &id, &credential)
+            .await?
+            .error_for_status()?;
+        assert_eq!(paired_status.headers()[header::CACHE_CONTROL], "no-store");
+        let paired_status = paired_status.json::<Value>().await?;
+        assert_eq!(paired_status["account"]["subject"], "google-oauth2|owner");
+        assert_eq!(
+            paired_status["account"]["email"],
+            "same-address@example.test"
+        );
+        assert_eq!(
+            gateway
+                .device_get("self", &id, &"b".repeat(64))
+                .await?
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
         let _socket = gateway
             .agent(
                 &id,

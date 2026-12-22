@@ -45,6 +45,19 @@ pub struct DeviceCatalog {
     pub external: Vec<String>,
 }
 
+#[derive(Deserialize)]
+pub struct PairedAccount {
+    pub issuer: String,
+    pub subject: String,
+    pub email: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct DeviceStatus {
+    pub online: bool,
+    pub account: Option<PairedAccount>,
+}
+
 fn profile_path() -> PathBuf {
     rust_data().join("shared-gateway.dat")
 }
@@ -99,15 +112,15 @@ impl Profile {
     }
 
     pub async fn online(&self, client: &reqwest::Client, base: &Url) -> Result<bool> {
-        #[derive(Deserialize)]
-        struct Status {
-            online: bool,
-        }
+        Ok(self.status(client, base).await?.online)
+    }
+
+    pub async fn status(&self, client: &reqwest::Client, base: &Url) -> Result<DeviceStatus> {
         ensure!(
             self.matches(base),
             "Gateway does not match the paired address"
         );
-        let status: Status = client
+        Ok(client
             .get(self.endpoint("api/pairing/self")?)
             .bearer_auth(&self.device_token)
             .timeout(Duration::from_secs(5))
@@ -115,8 +128,7 @@ impl Profile {
             .await?
             .error_for_status()?
             .json()
-            .await?;
-        Ok(status.online)
+            .await?)
     }
 
     pub async fn catalog(&self, client: &reqwest::Client, base: &Url) -> Result<DeviceCatalog> {
@@ -188,6 +200,15 @@ pub struct PendingPair {
     expires: Instant,
 }
 
+pub fn gateway_origin(endpoint: &str) -> Result<Url> {
+    let base = https_origin(endpoint.trim())?;
+    ensure!(
+        base.path() == "/",
+        "Enter the Gateway base address without /mcp"
+    );
+    Ok(base)
+}
+
 pub async fn begin(endpoint: &str, setup_workspace: Option<PathBuf>) -> Result<PendingPair> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -199,11 +220,7 @@ pub async fn begin(endpoint: &str, setup_workspace: Option<PathBuf>) -> Result<P
         !profile_path().exists(),
         "This Windows user already has a pairing profile"
     );
-    let base = https_origin(endpoint)?;
-    ensure!(
-        base.path() == "/",
-        "Enter the Gateway base address without /mcp"
-    );
+    let base = gateway_origin(endpoint)?;
     let client = crate::compat::http_client(&base)?;
     let device_token = Zeroizing::new(random_hex::<32>());
     let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into());

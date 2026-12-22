@@ -30,6 +30,7 @@ use crate::{
 
 pub const NAV: u16 = 200;
 pub const ACTION: u16 = 220;
+pub const ACTION_COUNT: u16 = 10;
 pub const TABLE: u16 = 240;
 pub const TABLE_SELECT: u16 = 241;
 pub const DEVICE_SELECT: u16 = 242;
@@ -46,15 +47,17 @@ pub enum Page {
     Tools,
     Runtime,
     Android,
+    Settings,
 }
 
 impl Page {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Overview,
         Self::Workspaces,
         Self::Tools,
         Self::Runtime,
         Self::Android,
+        Self::Settings,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -64,12 +67,13 @@ impl Page {
             Self::Tools => "Công cụ",
             Self::Runtime => "Tiến trình",
             Self::Android => "Android",
+            Self::Settings => "Cấu hình",
         }
     }
 
     fn columns(self) -> &'static [(&'static str, i32)] {
         match self {
-            Self::Overview => &[],
+            Self::Overview | Self::Settings => &[],
             Self::Workspaces => &[
                 ("Bí danh", 16),
                 ("Thư mục", 43),
@@ -95,6 +99,8 @@ impl Page {
                 "Mở",
                 "Mở log",
                 "Điều khiển .NET",
+                "Ghép máy…",
+                "Tài khoản ChatGPT",
             ],
             Self::Workspaces => &[
                 "Tạo mới",
@@ -121,6 +127,18 @@ impl Page {
                 "Chạy Agent",
                 "Dừng Agent",
             ],
+            Self::Settings => &[
+                "Lấy / Copy PIN",
+                "Ẩn mã",
+                "Từ chối",
+                "Thu hồi phiên",
+                "Làm mới PIN",
+                "Lưu cấu hình",
+                "Kiểm tra",
+                "Mặc định",
+                "Copy URL PIN",
+                "Mở Plugins",
+            ],
         }
     }
 }
@@ -130,10 +148,13 @@ pub struct Pages {
     navigation: Vec<HWND>,
     info: HWND,
     drives_info: HWND,
+    guide_box: HWND,
     status: HWND,
     table: HWND,
     device_label: HWND,
     device_select: HWND,
+    account_label: HWND,
+    account: HWND,
     buttons: Vec<HWND>,
     labels: Vec<HWND>,
     fields: Vec<HWND>,
@@ -153,6 +174,10 @@ pub struct Pages {
     android_worker: ManagedProcess,
     pending: Option<(Page, mpsc::Receiver<Result<Completed>>)>,
     notice: String,
+    pin_status: serde_json::Value,
+    pin_revealed: Option<zeroize::Zeroizing<String>>,
+    pin_online: bool,
+    conn_saved_domain: String,
 }
 
 enum Completed {
@@ -168,7 +193,7 @@ impl Pages {
             .enumerate()
             .map(|(index, page)| child(w!("BUTTON"), page.name(), BUTTON_STYLE, NAV + index as u16))
             .collect::<Result<_>>()?;
-        let buttons = (0..6)
+        let buttons = (0..ACTION_COUNT)
             .map(|index| child(w!("BUTTON"), "", BUTTON_STYLE, ACTION + index))
             .collect::<Result<_>>()?;
         let mut labels = Vec::with_capacity(5);
@@ -202,11 +227,19 @@ impl Pages {
             table,
             device_label: child(w!("STATIC"), "Thiết bị mặc định", 0, 0)?,
             device_select: child(w!("COMBOBOX"), "", COMBO_STYLE, DEVICE_SELECT)?,
+            account_label: child(w!("STATIC"), "Tài khoản ghép", 0, 0)?,
+            account: child(w!("STATIC"), "", SS_ENDELLIPSIS, 0)?,
             buttons,
             labels,
             fields,
             info: child(w!("STATIC"), "", SS_ENDELLIPSIS, 0)?,
             drives_info: child(w!("STATIC"), "", 0, 0)?,
+            guide_box: child(
+                w!("EDIT"),
+                "",
+                (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32 | WS_VSCROLL.0 | WS_BORDER.0,
+                0,
+            )?,
             status: child(w!("STATIC"), "", SS_ENDELLIPSIS, 0)?,
             writable: child(
                 w!("BUTTON"),
@@ -238,6 +271,10 @@ impl Pages {
             android_worker: ManagedProcess::legacy_agent(),
             pending: None,
             notice: String::new(),
+            pin_status: serde_json::json!({}),
+            pin_revealed: None,
+            pin_online: false,
+            conn_saved_domain: String::new(),
         })
     }
 
@@ -317,7 +354,10 @@ impl Pages {
             .chain([
                 &self.table,
                 &self.info,
+                &self.account_label,
+                &self.account,
                 &self.drives_info,
+                &self.guide_box,
                 &self.status,
                 &self.writable,
                 &self.device_label,
@@ -345,8 +385,30 @@ impl Pages {
                 set_text(*handle, label);
             }
         }
+        if page != Page::Settings {
+            self.hide_pin();
+        }
         if page == Page::Runtime {
             self.refresh_runtime();
+        }
+        if page == Page::Settings {
+            self.load_connection_settings();
+            if !cfg!(debug_assertions) {
+                self.conn_saved_domain = endpoint.trim_end_matches('/').to_owned();
+                set_text(self.fields[0], &self.conn_saved_domain);
+                set_text(self.fields[1], "5230");
+                let host = std::fs::read(backend::rust_data().join("shared-host.json"))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+                set_text(
+                    self.fields[2],
+                    host.as_ref()
+                        .and_then(|v| v["oauthAuthority"].as_str())
+                        .unwrap_or(""),
+                );
+                set_text(self.fields[3], "");
+            }
+            self.refresh_pin(false);
         }
         if page == Page::Overview {
             self.fill_devices();
@@ -366,12 +428,16 @@ impl Pages {
         let visible = self.page != Page::Tools;
         let overview = self.page == Page::Overview;
         let workspaces = self.page == Page::Workspaces;
+        let settings = self.page == Page::Settings;
         show(self.info, visible);
-        show(self.drives_info, workspaces);
+        show(self.drives_info, workspaces || settings);
+        show(self.guide_box, settings);
         show(self.status, visible);
-        show(self.table, visible && !overview);
+        show(self.table, visible && !overview && !settings);
         show(self.device_label, overview);
         show(self.device_select, overview);
+        show(self.account_label, overview);
+        show(self.account, overview);
 
         let labels = match self.page {
             Page::Workspaces => &["Bí danh", "Đường dẫn thư mục", "Mô tả"][..],
@@ -381,6 +447,12 @@ impl Pages {
                 "Port ghép đôi",
                 "Port kết nối",
                 "Mã ghép đôi",
+            ][..],
+            Page::Settings => &[
+                "Domain public HTTPS",
+                "Port loopback",
+                "OAuth Authority HTTPS",
+                "PIN Device ID (che mặc định)",
             ][..],
             _ => &[],
         };
@@ -406,6 +478,7 @@ impl Pages {
             place(self.device_label, CONTENT_LEFT + 17, 213, 125, 22);
             place(self.device_select, values, 207, 260, 224);
             place(self.buttons[0], values + 270, 207, 118, 28);
+            place(self.buttons[5], values + 398, 207, 108, 28);
             place(
                 self.info,
                 values,
@@ -413,11 +486,61 @@ impl Pages {
                 width - OVERVIEW_VALUE_OFFSET - 18,
                 21,
             );
+            place(self.account_label, CONTENT_LEFT + 17, 275, 125, 22);
+            place(
+                self.account,
+                values,
+                275,
+                width - OVERVIEW_VALUE_OFFSET - 178,
+                22,
+            );
+            place(self.buttons[6], right - 170, 269, 152, 28);
             place(self.buttons[1], right - 148, OVERVIEW_TUNNEL_Y, 80, 28);
             place(self.buttons[2], right - 60, OVERVIEW_TUNNEL_Y, 42, 28);
             place(self.status, CONTENT_LEFT, height - 81, width, 22);
             place(self.buttons[3], right - 250, height - 51, 94, 32);
             place(self.buttons[4], right - 146, height - 51, 146, 32);
+            return;
+        }
+
+        if settings {
+            place(self.info, CONTENT_LEFT, 70, width, 36);
+            place(self.drives_info, CONTENT_LEFT, 108, width, 24);
+            let field_box = |index: usize, x, y, w| {
+                place(self.labels[index], x, y, w, 18);
+                place(self.fields[index], x, y + 20, w, 25);
+            };
+            let half = (width - 14) / 2;
+            field_box(0, CONTENT_LEFT, 138, width - 160);
+            field_box(1, right - 146, 138, 146);
+            field_box(2, CONTENT_LEFT, 190, half);
+            field_box(3, CONTENT_LEFT + half + 14, 190, width - half - 14);
+            let guide_top = 246;
+            let guide_height = (height - 134 - guide_top).max(60);
+            place(self.guide_box, CONTENT_LEFT, guide_top, width, guide_height);
+            place(self.status, CONTENT_LEFT, height - 47, width, 24);
+            let row1 = 5i32;
+            let w1 = (width - (row1 - 1) * 7) / row1;
+            for i in 0..row1 {
+                place(
+                    self.buttons[i as usize],
+                    CONTENT_LEFT + i * (w1 + 7),
+                    height - 124,
+                    w1,
+                    30,
+                );
+            }
+            let row2 = 5i32;
+            let w2 = (width - (row2 - 1) * 7) / row2;
+            for i in 0..row2 {
+                place(
+                    self.buttons[(row1 + i) as usize],
+                    CONTENT_LEFT + i * (w2 + 7),
+                    height - 88,
+                    w2,
+                    30,
+                );
+            }
             return;
         }
 
@@ -489,6 +612,7 @@ impl Pages {
             Page::Workspaces => self.workspace_action(index),
             Page::Runtime => self.runtime_action(index, endpoint),
             Page::Android => self.android_action(index, endpoint),
+            Page::Settings => self.settings_action(index),
             Page::Tools => Ok(()),
         };
         if let Err(error) = result {
@@ -534,6 +658,8 @@ impl Pages {
             }
             3 => open_logs(&self.overview.log_dir())?,
             4 => open_legacy()?,
+            5 => crate::setup::launch_pairing(endpoint)?,
+            6 => shell_open("https://chatgpt.com/settings/plugins-settings")?,
             _ => {}
         }
         Ok(())
@@ -906,8 +1032,23 @@ impl Pages {
             None if self.overview.devices.is_empty() => "Chưa có thiết bị Windows".into(),
             None => "Chưa đặt thiết bị mặc định".into(),
         };
-        let _ = unsafe { EnableWindow(self.buttons[0], enabled && !self.overview.shared) };
         set_text(self.info, &detail);
+        let account = match &self.overview.paired_account {
+            Some(account) => match &account.email {
+                Some(email) => email.clone(),
+                None => {
+                    let issuer = url::Url::parse(&account.issuer).ok();
+                    issuer.as_ref().and_then(url::Url::host_str).map_or_else(
+                        || format!("ID {}", account.subject),
+                        |host| format!("ID {}  ·  {}", account.subject, host),
+                    )
+                }
+            },
+            None if !self.overview.online => "Chưa kiểm tra được tài khoản".into(),
+            None if self.overview.shared && self.overview.devices.is_empty() => "Chưa ghép".into(),
+            None => "Gateway chưa cung cấp thông tin tài khoản ghép".into(),
+        };
+        set_text(self.account, &account);
         let status = if self.notice.is_empty() {
             &self.overview.activation
         } else {
@@ -921,15 +1062,389 @@ impl Pages {
                 self.device_select,
                 enabled && !self.overview.devices.is_empty(),
             );
-            let _ = EnableWindow(self.buttons[0], enabled && can_set);
+            let _ = EnableWindow(self.buttons[0], enabled && !self.overview.shared && can_set);
             let _ = EnableWindow(self.buttons[1], enabled && self.overview.tunnel.is_some());
             let _ = EnableWindow(self.buttons[2], enabled && self.overview.tunnel.is_some());
+        }
+    }
+
+    fn set_capture_protected(&self, protect: bool) {
+        let affinity = if protect {
+            WDA_EXCLUDEFROMCAPTURE
+        } else {
+            WDA_NONE
+        };
+        unsafe {
+            let _ = SetWindowDisplayAffinity(self.window, affinity);
+        }
+    }
+
+    fn hide_pin(&mut self) {
+        if self.pin_revealed.is_some() {
+            self.pin_revealed = None;
+            self.set_capture_protected(false);
+        }
+    }
+
+    pub fn poll_pin(&mut self) {
+        if self.page == Page::Settings {
+            self.refresh_pin(false);
+            self.render_settings();
+        }
+    }
+
+    fn refresh_pin(&mut self, fetch_pin: bool) {
+        let cmd = if fetch_pin { "get_pin" } else { "status" };
+        match crate::shared::pin_ipc(cmd) {
+            Ok(mut val) => {
+                self.pin_online = true;
+                let changed = val.get("tag") != self.pin_status.get("tag");
+                if changed {
+                    self.hide_pin();
+                }
+                let pending = val
+                    .get("pending")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if !pending {
+                    self.hide_pin();
+                } else if fetch_pin && !changed {
+                    if let Some(pin) = val.get("pin").and_then(serde_json::Value::as_str) {
+                        self.set_capture_protected(true);
+                        let copied = {
+                            use arboard::SetExtWindows;
+                            arboard::Clipboard::new()
+                                .and_then(|mut c| {
+                                    c.set()
+                                        .exclude_from_monitoring()
+                                        .exclude_from_cloud()
+                                        .exclude_from_history()
+                                        .text(pin)
+                                })
+                                .is_ok()
+                        };
+                        self.pin_revealed = Some(zeroize::Zeroizing::new(pin.to_owned()));
+                        self.notice = if copied {
+                            "Đã hiện & sao chép PIN (bật chống capture, không lưu lịch sử clipboard)."
+                                .into()
+                        } else {
+                            "Đã hiện PIN (bật chống capture). Không sao chép được vào clipboard."
+                                .into()
+                        };
+                    }
+                }
+                if let Some(obj) = val.as_object_mut() {
+                    obj.remove("pin");
+                }
+                self.pin_status = val;
+            }
+            Err(_) => {
+                self.pin_online = false;
+                self.pin_status = serde_json::json!({});
+                self.hide_pin();
+            }
+        }
+    }
+
+    fn conn_settings_path(&self) -> PathBuf {
+        self.config_path
+            .with_file_name("connection-settings-dev.json")
+    }
+
+    fn load_connection_settings(&mut self) {
+        let path = self.conn_settings_path();
+        let data = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+        let domain = data
+            .as_ref()
+            .and_then(|v| v.get("publicBaseUrl"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("https://your-domain.ngrok-free.dev");
+        let port = data
+            .as_ref()
+            .and_then(|v| v.get("listenPort"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(5230);
+        let authority = data
+            .as_ref()
+            .and_then(|v| v.get("oauthAuthority"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("https://your-tenant.us.auth0.com/");
+        let pin_dev = data
+            .as_ref()
+            .and_then(|v| v.get("pinDeviceId"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        self.conn_saved_domain = domain.to_owned();
+        set_text(self.fields[0], domain);
+        set_text(self.fields[1], &port.to_string());
+        set_text(self.fields[2], authority);
+        send(self.fields[3], EM_SETPASSWORDCHAR, '●' as usize, 0);
+        set_text(self.fields[3], pin_dev);
+    }
+
+    fn validate_connection_fields(&self) -> Result<(String, u16, String, String)> {
+        let raw_domain = read(self.fields[0]);
+        let domain = raw_domain.trim().trim_end_matches('/');
+        let parsed = url::Url::parse(domain).context("Domain public phải là URL HTTPS hợp lệ")?;
+        ensure!(parsed.scheme() == "https", "Domain public phải dùng HTTPS");
+        ensure!(
+            parsed.path() == "/" && parsed.query().is_none() && parsed.fragment().is_none(),
+            "Domain public không được chứa path, query hoặc fragment"
+        );
+        let port: u16 = read(self.fields[1])
+            .trim()
+            .parse()
+            .context("Port loopback phải là số từ 1024 đến 65535")?;
+        ensure!(port >= 1024, "Port loopback phải >= 1024");
+        let auth_raw = read(self.fields[2]).trim().to_owned();
+        let auth_parsed =
+            url::Url::parse(&auth_raw).context("OAuth Authority phải là URL HTTPS hợp lệ")?;
+        ensure!(
+            auth_parsed.scheme() == "https",
+            "OAuth Authority phải dùng HTTPS"
+        );
+        let pin_dev = read(self.fields[3]).trim().to_owned();
+        ensure!(
+            pin_dev.is_empty()
+                || (pin_dev.len() <= 80
+                    && pin_dev
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')),
+            "PIN Device ID chỉ gồm ký tự ASCII, '-' hoặc '_'"
+        );
+        Ok((
+            parsed.origin().ascii_serialization(),
+            port,
+            auth_raw,
+            pin_dev,
+        ))
+    }
+
+    fn settings_action(&mut self, index: usize) -> Result<()> {
+        ensure!(
+            cfg!(debug_assertions) || !matches!(index, 5 | 7),
+            "Only available in Debug"
+        );
+        match index {
+            0 => self.refresh_pin(true),
+            1 => {
+                self.hide_pin();
+                self.notice = "Đã ẩn và xóa PIN khỏi giao diện.".into();
+            }
+            2 => {
+                let val = crate::shared::pin_ipc("deny")?;
+                self.pin_online = true;
+                self.pin_status = val;
+                self.hide_pin();
+                self.notice = "Đã từ chối yêu cầu PIN đang chờ.".into();
+            }
+            3 => {
+                let val = crate::shared::pin_ipc("revoke_all")?;
+                self.pin_online = true;
+                self.pin_status = val;
+                self.hide_pin();
+                self.notice = "Đã thu hồi toàn bộ phiên OAuth PIN.".into();
+            }
+            4 => self.refresh_pin(false),
+            5 => {
+                let (domain, port, authority, pin_dev) = self.validate_connection_fields()?;
+                let domain_changed =
+                    !self.conn_saved_domain.is_empty() && self.conn_saved_domain != domain;
+                let path = self.conn_settings_path();
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let payload = serde_json::json!({
+                    "publicBaseUrl": domain,
+                    "listenPort": port,
+                    "mcpEndpoint": format!("{domain}/mcp"),
+                    "pinMcpEndpoint": format!("{domain}/pin/mcp"),
+                    "oauthAuthority": authority,
+                    "pinDeviceId": pin_dev,
+                });
+                std::fs::write(&path, serde_json::to_vec_pretty(&payload)?)?;
+                set_text(self.fields[0], &domain);
+                self.conn_saved_domain = domain;
+                self.notice = if domain_changed {
+                    "Đã lưu cấu hình dev riêng. Đổi domain cần xác thực lại OAuth và restart gateway dev."
+                        .into()
+                } else {
+                    "Đã lưu cấu hình dev riêng (không chạm Shared production).".into()
+                };
+            }
+            6 => {
+                let (domain, port, _authority, _pin_dev) = self.validate_connection_fields()?;
+                let (local_ok, remote_ok) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map(|rt| {
+                        rt.block_on(async {
+                            let local = reqwest::Client::builder()
+                                .no_proxy()
+                                .timeout(std::time::Duration::from_secs(3))
+                                .build()
+                                .ok();
+                            let local_ok = match local {
+                                Some(c) => c
+                                    .get(format!("http://127.0.0.1:{port}/healthz"))
+                                    .send()
+                                    .await
+                                    .is_ok_and(|r| r.status().is_success()),
+                                None => false,
+                            };
+                            let remote = reqwest::Client::builder()
+                                .timeout(std::time::Duration::from_secs(5))
+                                .build()
+                                .ok();
+                            let remote_ok = match remote {
+                                Some(c) => c
+                                    .get(format!("{domain}/.well-known/oauth-authorization-server"))
+                                    .header("ngrok-skip-browser-warning", "true")
+                                    .send()
+                                    .await
+                                    .is_ok_and(|r| r.status().is_success()),
+                                None => false,
+                            };
+                            (local_ok, remote_ok)
+                        })
+                    })
+                    .unwrap_or((false, false));
+                self.notice = format!(
+                    "Kiểm tra: local 127.0.0.1:{port} {} · remote {domain} {}",
+                    if local_ok { "OK" } else { "LỖI" },
+                    if remote_ok { "OK" } else { "LỖI" }
+                );
+            }
+            7 => {
+                set_text(self.fields[0], "https://your-domain.ngrok-free.dev");
+                set_text(self.fields[1], "5230");
+                set_text(self.fields[2], "https://your-tenant.us.auth0.com/");
+                set_text(self.fields[3], "");
+                self.notice =
+                    "Đã khôi phục giá trị mặc định trên form (bấm 'Lưu cấu hình' để áp dụng)."
+                        .into();
+            }
+            8 => {
+                let (domain, _port, _authority, _pin_dev) = self.validate_connection_fields()?;
+                let pin_url = format!("{domain}/pin/mcp");
+                arboard::Clipboard::new()?.set_text(&pin_url)?;
+                self.notice = format!("Đã sao chép MCP URL: {pin_url}");
+            }
+            9 => shell_open("https://chatgpt.com/settings/plugins-settings")?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn render_settings(&self) {
+        let pending = self
+            .pin_status
+            .get("pending")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let sessions = self
+            .pin_status
+            .get("sessions")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let tag = self
+            .pin_status
+            .get("tag")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("--------");
+        let rem = self
+            .pin_status
+            .get("remainingSecs")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let synced_domain = read(self.fields[0]).trim().trim_end_matches('/').to_owned();
+        let synced_port = read(self.fields[1]).trim().to_owned();
+        let client = self
+            .pin_status
+            .get("client")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("OAuth");
+        let info = if !self.pin_online {
+            format!(
+                "MCP: {synced_domain}/mcp  ·  PIN MCP: {synced_domain}/pin/mcp  ·  Local: 127.0.0.1:{synced_port}\nChưa kết nối được dịch vụ PIN."
+            )
+        } else if pending {
+            format!(
+                "MCP: {synced_domain}/mcp  ·  PIN MCP: {synced_domain}/pin/mcp\n{client} · Yêu cầu {tag} · còn {rem}s · {sessions} phiên hoạt động"
+            )
+        } else {
+            format!(
+                "MCP: {synced_domain}/mcp  ·  PIN MCP: {synced_domain}/pin/mcp\nĐang chờ yêu cầu OAuth PIN · {sessions} phiên hoạt động"
+            )
+        };
+        let pin_line = match &self.pin_revealed {
+            Some(pin) => format!(
+                "Mã PIN: {}   (đang bật bảo vệ chống chụp màn hình)",
+                pin.as_str()
+            ),
+            None if pending => "Mã PIN: ••••••••   (bấm 'Lấy / Copy PIN' để hiện)".into(),
+            None => "Mã PIN: --------".into(),
+        };
+        let mode_label = if cfg!(debug_assertions) {
+            "DEBUG (dữ liệu dev riêng — không ảnh hưởng Shared production)"
+        } else {
+            "PRODUCTION"
+        };
+        let plugin_name = if cfg!(debug_assertions) {
+            "AgentBridge PIN Dev"
+        } else {
+            "AgentBridge"
+        };
+        let guide = format!(
+            "HƯỚNG DẪN THIẾT LẬP PLUGIN CHATGPT  [{mode_label}]\r\n\
+1. Mở ChatGPT (bấm 'Mở Plugins') → Plugins → Add custom MCP server.\r\n\
+2. Điền đầy đủ các trường:\r\n\
+   • Name: {plugin_name}\r\n\
+   • Description: Kết nối desktop Windows qua OAuth PIN (tự refresh token, chỉ cấp quyền thiết bị đã ghép).\r\n\
+   • MCP Server URL: {synced_domain}/pin/mcp   (bấm 'Copy URL PIN')\r\n\
+   • Authentication: chọn OAuth (dùng DCR + PKCE S256, không cần Client ID/Secret thủ công).\r\n\
+   • Advanced fields: để trống / mặc định (Discovery: {synced_domain}/.well-known/oauth-authorization-server · Scopes: dev:execute offline_access).\r\n\
+3. Tích ô xác nhận tin cậy → bấm Create.\r\n\
+4. Trên màn hình phê duyệt, bấm Continue → đối chiếu mã yêu cầu 8 ký tự với dòng trạng thái bên trên.\r\n\
+5. Quay lại tab Cấu hình này → bấm 'Lấy / Copy PIN' → dán vào trình duyệt → bấm Cho phép (không gửi PIN vào chat; mã tự ẩn/xóa khi dùng hoặc hết hạn).\r\n\
+6. Kiểm tra kết nối: bấm 'Kiểm tra' bên dưới (local /healthz & remote discovery) và gọi thử device_list trong ChatGPT."
+        );
+        set_text(self.info, &info);
+        set_text(self.drives_info, &pin_line);
+        let guide = if cfg!(debug_assertions) {
+            guide
+        } else {
+            format!(
+                "AgentBridge Shared · PRODUCTION\r\nChatGPT tiếp tục dùng {synced_domain}/mcp.\r\nAntigravity dùng {synced_domain}/pin/mcp qua OAuth và PKCE S256.\r\nĐối chiếu mã yêu cầu trên trình duyệt với mã ở trên trước khi bấm Lấy / Copy PIN. Chỉ nhập PIN vào trang phê duyệt của đúng máy chủ. PIN dùng một lần và hết hạn sau 120 giây."
+            )
+        };
+        set_text(self.guide_box, &guide);
+        let status = if self.notice.is_empty() {
+            "Chỉ hiển thị mã khi bạn yêu cầu. Tự ẩn/xóa khi dùng/hết hạn. Không ghi log secret."
+        } else {
+            &self.notice
+        };
+        set_text(self.status, status);
+        unsafe {
+            let _ = EnableWindow(self.buttons[0], self.pin_online && pending);
+            let _ = EnableWindow(self.buttons[1], self.pin_revealed.is_some());
+            let _ = EnableWindow(self.buttons[2], self.pin_online && pending);
+            let _ = EnableWindow(self.buttons[3], self.pin_online);
+            let _ = EnableWindow(self.buttons[4], true);
+            let _ = EnableWindow(self.buttons[5], cfg!(debug_assertions));
+            let _ = EnableWindow(self.buttons[6], true);
+            let _ = EnableWindow(self.buttons[7], cfg!(debug_assertions));
+            let _ = EnableWindow(self.buttons[8], true);
+            let _ = EnableWindow(self.buttons[9], true);
         }
     }
 
     fn render(&mut self) {
         match self.page {
             Page::Overview => return self.render_overview(),
+            Page::Settings => return self.render_settings(),
             Page::Tools => return,
             _ => {}
         }
@@ -996,7 +1511,7 @@ impl Pages {
                     ),
                 )
             }
-            Page::Overview | Page::Tools => unreachable!(),
+            Page::Overview | Page::Settings | Page::Tools => unreachable!(),
         };
         set_text(self.info, &text);
         let status = if !self.notice.is_empty() {
@@ -1011,7 +1526,7 @@ impl Pages {
                 Page::Android => {
                     "Nhập thông tin từ Wireless debugging trên thiết bị rồi chọn thao tác ADB."
                 }
-                Page::Overview | Page::Tools => unreachable!(),
+                Page::Overview | Page::Settings | Page::Tools => unreachable!(),
             }
         };
         set_text(self.status, status);

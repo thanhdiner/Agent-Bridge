@@ -43,6 +43,7 @@ const TITLE: PCWSTR = w!("AgentBridge Rust");
 const CLASS: PCWSTR = w!("AgentBridgeRustControlCenterV3");
 const APP_ICON: PCWSTR = PCWSTR(1usize as *const u16);
 const MODE: u16 = 101;
+const CAPTURE_MODE: u16 = 124;
 const URL: u16 = 102;
 const REFRESH: u16 = 103;
 const SEARCH: u16 = 104;
@@ -57,6 +58,7 @@ const COMMAND: u32 = WM_APP + 1;
 const TRAY: u32 = WM_APP + 2;
 const RESTORE: u32 = WM_APP + 3;
 const HOST_HANDOFF: u32 = WM_APP + 4;
+const PAIRING_COMPLETED: u32 = WM_APP + 5;
 const HIDE: u16 = 118;
 const EXTERNAL_SELECT: u16 = 120;
 const EXTERNAL_TOGGLE: u16 = 121;
@@ -80,8 +82,8 @@ const POSITIVE_BG: COLORREF = COLORREF(0x393721);
 pub const SIDEBAR_WIDTH: i32 = 194;
 pub const CONTENT_LEFT: i32 = SIDEBAR_WIDTH + 24;
 pub const CONTENT_PADDING: i32 = 24;
-pub const OVERVIEW_GATEWAY_Y: i32 = 270;
-pub const OVERVIEW_TUNNEL_Y: i32 = 311;
+pub const OVERVIEW_GATEWAY_Y: i32 = 310;
+pub const OVERVIEW_TUNNEL_Y: i32 = 351;
 pub const OVERVIEW_VALUE_OFFSET: i32 = 148;
 pub const BUTTON_STYLE: u32 = BS_OWNERDRAW as u32;
 pub const COMBO_STYLE: u32 =
@@ -90,6 +92,12 @@ pub const COMBO_STYLE: u32 =
 thread_local! {
     static VIEW: RefCell<Option<View>> = const { RefCell::new(None) };
     static ACTIVE_PAGE: Cell<Page> = const { Cell::new(Page::Overview) };
+}
+
+pub fn notify_pairing_completed() {
+    if let Ok(window) = unsafe { FindWindowW(CLASS, None) } {
+        let _ = unsafe { PostMessageW(Some(window), PAIRING_COMPLETED, WPARAM(0), LPARAM(0)) };
+    }
 }
 
 pub fn run(
@@ -113,7 +121,17 @@ pub fn run(
         }
     };
     unsafe {
-        if let Ok(existing) = FindWindowW(CLASS, None) {
+        let dev_isolated = {
+            #[cfg(debug_assertions)]
+            {
+                std::env::var_os("AGENTBRIDGE_DEV_DATA_DIR").is_some_and(|v| !v.is_empty())
+            }
+            #[cfg(not(debug_assertions))]
+            {
+                false
+            }
+        };
+        if !dev_isolated && let Ok(existing) = FindWindowW(CLASS, None) {
             ensure!(
                 !host_shared,
                 "An older AgentBridge GUI is running without Shared host handoff"
@@ -227,12 +245,21 @@ pub fn run(
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW,
                 )?;
             }
-            let _ = PostMessageW(
-                Some(window),
-                COMMAND,
-                WPARAM(gui_pages::NAV as usize),
-                LPARAM(0),
-            );
+            let start_nav = {
+                #[cfg(debug_assertions)]
+                {
+                    if std::env::var("AGENTBRIDGE_START_PAGE").as_deref() == Ok("settings") {
+                        gui_pages::NAV + 5
+                    } else {
+                        gui_pages::NAV
+                    }
+                }
+                #[cfg(not(debug_assertions))]
+                {
+                    gui_pages::NAV
+                }
+            };
+            let _ = PostMessageW(Some(window), COMMAND, WPARAM(start_nav as usize), LPARAM(0));
 
             let mut message = MSG::default();
             loop {
@@ -288,12 +315,12 @@ unsafe extern "system" fn window_proc(
                     | EXTERNAL_DISCOVER
                     | SETUP
             ) || (TOOL_ACTION..TOOL_ACTION + 4).contains(&id)
-                || (gui_pages::NAV..gui_pages::NAV + 5).contains(&id)
-                || (gui_pages::ACTION..gui_pages::ACTION + 6).contains(&id))
+                || (gui_pages::NAV..gui_pages::NAV + 6).contains(&id)
+                || (gui_pages::ACTION..gui_pages::ACTION + gui_pages::ACTION_COUNT).contains(&id))
                 && reason == BN_CLICKED)
                 || (matches!(
                     id,
-                    MODE | FILTER | EXTERNAL_SELECT | gui_pages::DEVICE_SELECT
+                    MODE | CAPTURE_MODE | FILTER | EXTERNAL_SELECT | gui_pages::DEVICE_SELECT
                 ) && reason == CBN_SELCHANGE)
                 || (id == SEARCH && reason == EN_CHANGE)
             {
@@ -373,6 +400,18 @@ unsafe extern "system" fn window_proc(
             update(|view| view.command(wparam.0 as u16));
             LRESULT(0)
         }
+        PAIRING_COMPLETED => {
+            update(|view| {
+                let endpoint = read(view.controls.endpoint);
+                view.pages
+                    .start_paired_worker(endpoint.trim(), view.startup_desktop);
+                if view.pages.page == Page::Overview {
+                    view.pages.refresh_overview(endpoint.trim());
+                    view.repaint();
+                }
+            });
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == LOADING_TIMER => {
             update(View::poll_gateway);
             LRESULT(0)
@@ -383,6 +422,7 @@ unsafe extern "system" fn window_proc(
         }
         WM_TIMER if wparam.0 == SHARED_HOST_TIMER => {
             update(|view| {
+                view.pages.poll_pin();
                 if let Some(host) = view.shared_host.host_mut() {
                     if let Err(error) = host.keep_running() {
                         view.notice = error.to_string();
@@ -499,6 +539,8 @@ fn update(action: impl FnOnce(&mut View)) {
 
 struct Controls {
     mode: HWND,
+    capture: HWND,
+    capture_label: HWND,
     endpoint_label: HWND,
     endpoint: HWND,
     refresh: HWND,
@@ -600,6 +642,8 @@ impl View {
         let child = |class, title, style, id| control(window, module, class, title, style, id);
         let controls = Controls {
             mode: child(w!("COMBOBOX"), "", COMBO_STYLE, MODE)?,
+            capture: child(w!("COMBOBOX"), "", COMBO_STYLE, CAPTURE_MODE)?,
+            capture_label: child(w!("STATIC"), "Chụp ảnh", 0, 0)?,
             endpoint_label: child(w!("STATIC"), "Địa chỉ Gateway", 0, 0)?,
             endpoint: child(
                 w!("EDIT"),
@@ -646,6 +690,7 @@ impl View {
             )?,
             copy: child(w!("BUTTON"), "Lưu và sao chép MCP", BUTTON_STYLE, COPY)?,
         };
+        init_capture_choice(controls.capture);
         for label in ["Gateway", "Rust cục bộ"] {
             send_text(controls.mode, CB_ADDSTRING, 0, label);
         }
@@ -789,11 +834,13 @@ impl View {
         let c = &self.controls;
         let size = self.fonts.normal.0.0 as usize;
         self.pages.font(size, self.dpi);
-        for combo in [c.mode, c.filter, c.external_select] {
+        for combo in [c.mode, c.capture, c.filter, c.external_select] {
             combo_height(combo, self.dpi);
         }
         for control in [
             c.mode,
+            c.capture,
+            c.capture_label,
             c.endpoint_label,
             c.endpoint,
             c.refresh,
@@ -839,6 +886,8 @@ impl View {
         let addresses = overview || (tools && gateway);
         for control in [
             c.mode,
+            c.capture,
+            c.capture_label,
             c.search_label,
             c.search,
             c.table,
@@ -908,6 +957,8 @@ impl View {
             let search_top = 201;
             let groups_right = if gateway { right - 164 } else { right };
             position(c.mode, right - 152, 30, 152, 178);
+            position(c.capture_label, right - 416, 35, 80, 23);
+            position(c.capture, right - 332, 30, 164, 150);
             position(c.search_label, CONTENT_LEFT, search_top + 6, 102, 22);
             position(
                 c.search,
@@ -1191,7 +1242,7 @@ impl View {
             }
             return;
         }
-        if (gui_pages::ACTION..gui_pages::ACTION + 6).contains(&id) {
+        if (gui_pages::ACTION..gui_pages::ACTION + gui_pages::ACTION_COUNT).contains(&id) {
             self.pages
                 .action((id - gui_pages::ACTION) as usize, &endpoint);
             return;
@@ -1207,6 +1258,26 @@ impl View {
             }
             REFRESH if self.pages.page == Page::Overview => self.pages.refresh_overview(&endpoint),
             REFRESH => self.load_gateway(false),
+            CAPTURE_MODE => {
+                let index = send(self.controls.capture, CB_GETCURSEL, 0, 0) as usize;
+                self.notice = match crate::desktop::feedback::save_mode(index) {
+                    Ok(()) => {
+                        "Đã lưu chế độ chụp cho các phiên được cấp quyền trên máy này.".into()
+                    }
+                    Err(_) => {
+                        send(
+                            self.controls.capture,
+                            CB_SETCURSEL,
+                            crate::desktop::feedback::selected() as usize,
+                            0,
+                        );
+                        "Không lưu được chế độ chụp.".into()
+                    }
+                };
+                unsafe {
+                    let _ = InvalidateRect(Some(self.window), None, false);
+                }
+            }
             MODE => {
                 self.mode = if send(self.controls.mode, CB_GETCURSEL, 0, 0) == 1 {
                     Source::Native
@@ -1617,7 +1688,12 @@ impl View {
         let page = self.pages.page;
         draw.text(
             &self.fonts.title,
-            (CONTENT_LEFT, 22, content - 165, 38),
+            (
+                CONTENT_LEFT,
+                22,
+                content - if page == Page::Tools { 420 } else { 165 },
+                38,
+            ),
             page.name(),
             INK,
         );
@@ -1630,9 +1706,9 @@ impl View {
 
     fn paint_overview(&self, draw: &Draw, width: i32, height: i32) {
         let overview = self.pages.overview();
-        let connected = !overview.devices.is_empty();
+        let connected = overview.online_devices > 0;
         let agent_status = if connected {
-            format!("{} đang kết nối", overview.devices.len())
+            format!("{} đang kết nối", overview.online_devices)
         } else {
             "Chưa kết nối".into()
         };
@@ -1706,7 +1782,7 @@ impl View {
             BACKGROUND,
             DIVIDER,
         );
-        for (label, y) in [("MCP qua tunnel", OVERVIEW_TUNNEL_Y), ("Thư mục log", 351)] {
+        for (label, y) in [("MCP qua tunnel", OVERVIEW_TUNNEL_Y), ("Thư mục log", 391)] {
             draw.text(
                 &self.fonts.label,
                 (CONTENT_LEFT + 17, y, 125, 28),
@@ -1724,7 +1800,7 @@ impl View {
         );
         draw.text(
             &self.fonts.normal,
-            (value_left, 351, value_width, 28),
+            (value_left, 391, value_width, 28),
             &overview.log_dir().to_string_lossy(),
             INK,
         );
@@ -2205,6 +2281,7 @@ fn draw_item(window: HWND, item: &DRAWITEMSTRUCT) {
             Page::Tools => "\u{e90f}",
             Page::Runtime => "\u{e950}",
             Page::Android => "\u{e8ea}",
+            Page::Settings => "\u{e713}",
         };
         let icon_font = Font::named(
             15,
@@ -2456,6 +2533,69 @@ fn tray_menu(window: HWND) {
             }
         }
     }
+}
+
+fn init_capture_choice(combo: HWND) {
+    for label in crate::desktop::feedback::MODES {
+        send_text(combo, CB_ADDSTRING, 0, label);
+    }
+    send(
+        combo,
+        CB_SETCURSEL,
+        crate::desktop::feedback::selected() as usize,
+        0,
+    );
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires isolated Debug data directory and Win32"]
+fn capture_combo_roundtrip() -> Result<()> {
+    ensure!(
+        cfg!(debug_assertions) && std::env::var_os("AGENTBRIDGE_DEV_DATA_DIR").is_some(),
+        "Need isolated dev directory"
+    );
+    unsafe {
+        let module: HINSTANCE = GetModuleHandleW(None)?.into();
+        let window = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("STATIC"),
+            w!("isolated capture settings"),
+            WS_POPUP,
+            0,
+            0,
+            400,
+            200,
+            None,
+            None,
+            Some(module),
+            None,
+        )?;
+        let create = || {
+            control(
+                window,
+                module,
+                w!("COMBOBOX"),
+                "",
+                COMBO_STYLE,
+                CAPTURE_MODE,
+            )
+        };
+        let combo = create()?;
+        init_capture_choice(combo);
+        assert_eq!(send(combo, CB_GETCOUNT, 0, 0), 3);
+        assert_eq!(send(combo, CB_GETCURSEL, 0, 0), 1);
+        for index in [0, 2, 1] {
+            send(combo, CB_SETCURSEL, index, 0);
+            crate::desktop::feedback::save_mode(send(combo, CB_GETCURSEL, 0, 0) as usize)?;
+            let restored = create()?;
+            init_capture_choice(restored);
+            assert_eq!(send(restored, CB_GETCURSEL, 0, 0), index as isize);
+            DestroyWindow(restored)?;
+        }
+        DestroyWindow(window)?;
+    }
+    Ok(())
 }
 
 fn visible(window: HWND, visible: bool) {

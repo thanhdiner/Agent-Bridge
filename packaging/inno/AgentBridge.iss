@@ -49,3 +49,27 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\AgentBridge.Desktop.exe"; WorkingDir: "{app}"; Description: "Launch AgentBridge"; Flags: nowait postinstall skipifsilent
+
+[Code]
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ScriptPath: String;
+  ResultCode: Integer;
+  Completed: Boolean;
+begin
+  if CurStep <> ssPostInstall then
+    Exit;
+  ScriptPath := ExpandConstant('{app}\install-external-mcp.ps1');
+  WizardForm.StatusLabel.Caption := 'Installing external MCP tools. This may take a few minutes...';
+  repeat
+    Completed := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+      '-NoProfile -ExecutionPolicy Bypass -File "' + ScriptPath + '"',
+      ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    if Completed and (ResultCode = 0) then
+      Exit;
+    Log(Format('External MCP setup did not complete (code %d). Retry with %s.', [ResultCode, ScriptPath]));
+    if WizardSilent then
+      Exit;
+  until MsgBox('External MCP tools could not finish installing. Choose Retry to try again, or Cancel to finish installing AgentBridge and retry later with the script:' + #13#10 + ScriptPath,
+    mbError, MB_RETRYCANCEL) = IDCANCEL;
+end;

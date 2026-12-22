@@ -36,6 +36,8 @@ pub struct Device {
     pub device_id: String,
     pub device_name: String,
     pub owner: Owner,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_email: Option<String>,
     token_hash: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     grants: Vec<Grant>,
@@ -100,6 +102,7 @@ struct Pending {
     token_hash: String,
     expires: Instant,
     claim: Option<(Owner, String)>,
+    owner_email: Option<String>,
 }
 
 struct Invite {
@@ -190,12 +193,13 @@ impl Store {
                 token_hash: hash(token),
                 expires: Instant::now() + PAIRING_LIFETIME,
                 claim: None,
+                owner_email: None,
             },
         );
         Some((code, device_id))
     }
 
-    pub fn claim(&mut self, owner: &Owner, code: &str) -> Option<String> {
+    pub fn claim(&mut self, owner: &Owner, code: &str, email: Option<&str>) -> Option<String> {
         self.prune();
         if self.devices(owner).count() >= MAX_DEVICES {
             return None;
@@ -204,7 +208,13 @@ impl Store {
         let (current, confirmation) = pending
             .claim
             .get_or_insert_with(|| (owner.clone(), random_hex::<8>()));
-        (current == owner).then(|| confirmation.clone())
+        if current != owner {
+            return None;
+        }
+        if let Some(email) = email {
+            pending.owner_email = Some(email.to_owned());
+        }
+        Some(confirmation.clone())
     }
 
     pub fn confirm(
@@ -237,6 +247,7 @@ impl Store {
             device_id: pending.device_id.clone(),
             device_name: pending.device_name.clone(),
             owner: owner.clone(),
+            owner_email: pending.owner_email.clone(),
             token_hash: pending.token_hash.clone(),
             grants: Vec::new(),
         });
@@ -246,10 +257,18 @@ impl Store {
     }
 
     pub fn authenticates(&self, device_id: &str, token: &str) -> bool {
-        valid_hex(token, 64)
-            && self.state.devices.iter().any(|device| {
-                device.device_id == device_id && same(&device.token_hash, &hash(token))
-            })
+        self.authenticated_device(device_id, token).is_some()
+    }
+
+    pub fn authenticated_device(&self, device_id: &str, token: &str) -> Option<&Device> {
+        if !valid_hex(token, 64) {
+            return None;
+        }
+        let token_hash = hash(token);
+        self.state
+            .devices
+            .iter()
+            .find(|device| device.device_id == device_id && same(&device.token_hash, &token_hash))
     }
 
     pub fn devices<'a>(&'a self, owner: &'a Owner) -> impl Iterator<Item = &'a Device> {
@@ -272,6 +291,14 @@ impl Store {
             .devices
             .iter()
             .any(|device| device.device_id == id)
+    }
+
+    pub(crate) fn paired_owner(&self, id: &str) -> Option<Owner> {
+        self.state
+            .devices
+            .iter()
+            .find(|d| d.device_id == id)
+            .map(|d| d.owner.clone())
     }
 
     pub fn grants(&self, caller: &Owner, id: &str) -> Option<&[Grant]> {
@@ -541,7 +568,7 @@ mod tests {
         let stranger = identity("stranger");
         let token = random_hex::<32>();
         let (pairing, device) = store.start("DINER", &token).unwrap();
-        let confirmation = store.claim(&owner, &pairing).unwrap();
+        let confirmation = store.claim(&owner, &pairing, None).unwrap();
         assert!(store.confirm(&device, &pairing, &confirmation, &token)?);
         let legacy_store = fs::read_to_string(&path)?;
         assert!(!legacy_store.contains("\"Grants\""));
@@ -603,8 +630,10 @@ mod tests {
         let mut store = Store::open(&path)?;
         assert!(Store::open(&path).is_err());
         let (code, device) = store.start("Windows", &token).unwrap();
-        let confirmation = store.claim(&owner, &code.to_ascii_lowercase()).unwrap();
-        assert!(store.claim(&other, &code).is_none());
+        let confirmation = store
+            .claim(&owner, &code.to_ascii_lowercase(), None)
+            .unwrap();
+        assert!(store.claim(&other, &code, None).is_none());
         assert!(!store.confirm(&device, &code, &confirmation, &"0".repeat(64))?);
         assert!(store.confirm(&device, &code, &confirmation, &token)?);
         assert!(store.confirm(&device, &code, &confirmation, &token)?);

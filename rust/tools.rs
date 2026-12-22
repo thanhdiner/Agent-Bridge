@@ -105,10 +105,17 @@ impl Tool {
             }})
         };
         let mut properties = Map::new();
+        #[cfg(feature = "dev-live-preview")]
+        if self.name == "window_screenshot" {
+            properties.insert("previewPid".into(),json!({"type":"integer","minimum":1,"maximum":4294967295u32,
+                "description":"Guard for user-started preview refreshes. Requires same foreground window process."}));
+        }
         let mut required = Vec::new();
         for token in self.properties.split_ascii_whitespace() {
             let (name, property_type) = token.split_once(':').expect("static property");
             let property = match property_type.trim_end_matches('?') {
+                "lease" => json!({"type":"integer","minimum":1,"maximum":60000,"default":10000}),
+                "button" => json!({"type":"string","enum":["left","middle","right"]}),
                 "s" => json!({"type": "string"}),
                 "b" => json!({"type": "boolean"}),
                 "i" => json!({"type": "integer"}),
@@ -133,9 +140,23 @@ impl Tool {
                 required.push(name);
             }
         }
+        if desktop::feedback::supported(self.command) {
+            properties.insert("autoScreenshot".into(), json!({
+                "type":"string","enum":["off","window","adaptive","sheet"],"default":"off",
+                "description":"Omit for device settings. Auto may return the entire virtual desktop (all monitors) when authorized. Manual sends no image. Realtime Cache is window-only. Use off for sensitive input. window returns one foreground image, adaptive compares before/after, sheet returns 6 window frames."
+            }));
+        }
         match json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
         {
-            Value::Object(schema) => schema,
+            Value::Object(mut schema) => {
+                if self.name == "hold_extend" {
+                    schema.insert(
+                        "oneOf".into(),
+                        json!([{"required":["key"]},{"required":["button"]}]),
+                    );
+                }
+                schema
+            }
             _ => unreachable!("object literal"),
         }
     }
@@ -161,11 +182,27 @@ impl Tool {
                 Some("array") => value.is_array(),
                 _ => return Err(ToolError::invalid(format!("Unknown argument {key}"))),
             };
-            if !valid {
+            if !valid
+                || (key == "leaseMs" && !matches!(value.as_u64(), Some(1..=60000)))
+                || properties[key]
+                    .get("enum")
+                    .and_then(Value::as_array)
+                    .is_some_and(|choices| !choices.contains(value))
+            {
                 return Err(ToolError::invalid(format!("Invalid value for {key}")));
             }
         }
+        if self.name == "hold_extend" && args.contains_key("key") == args.contains_key("button") {
+            return Err(ToolError::invalid("Specify exactly one key or button"));
+        }
         Ok(())
+    }
+
+    pub fn hold(&self) -> bool {
+        matches!(
+            self.name,
+            "key_down" | "mouse_down" | "key_up" | "mouse_up" | "hold_extend" | "release_all"
+        )
     }
 }
 
@@ -604,17 +641,59 @@ pub static TOOLS: &[Tool] = &[
         "expectedForegroundWindowHandle:s x:i y:i direction:s notches:i? monitorIndex:i? expectedProcessId:i? expectedWindowTitle:s?"
     ),
     tool!(
+        "mouse_down",
+        "MouseDownCommand",
+        DesktopWrite,
+        "Hold a mouse button at a guarded screen point. Return inputSession for subsequent Shared calls. Default 10000 ms, maximum 60000.",
+        "expectedForegroundWindowHandle:s x:i y:i button:button? monitorIndex:i? expectedProcessId:i? expectedWindowTitle:s? leaseMs:lease?"
+    ),
+    tool!(
+        "mouse_up",
+        "MouseUpCommand",
+        DesktopWrite,
+        "Release one mouse button owned by this input session. Defaults to left.",
+        "button:button?"
+    ),
+    tool!(
+        "key_down",
+        "KeyDownCommand",
+        DesktopWrite,
+        "Hold one key or modifier in the foreground. Return inputSession for subsequent Shared calls. Default 10000 ms, maximum 60000.",
+        "expectedForegroundWindowHandle:s key:s expectedProcessId:i? expectedWindowTitle:s? leaseMs:lease?"
+    ),
+    tool!(
+        "key_up",
+        "KeyUpCommand",
+        DesktopWrite,
+        "Release one key owned by this input session.",
+        "key:s"
+    ),
+    tool!(
+        "hold_extend",
+        "HoldExtendCommand",
+        DesktopWrite,
+        "Renew one live key or button from now. Specify exactly one selector. Repeat before expiry as needed.",
+        "key:s? button:button? leaseMs:lease?"
+    ),
+    tool!(
+        "release_all",
+        "ReleaseAllCommand",
+        DesktopWrite,
+        "Release all inputs owned by this input session on this device.",
+        ""
+    ),
+    tool!(
         "screen_drag",
         "ScreenDragCommand",
         DesktopWrite,
-        "Drag between physical screen points while verifying the foreground window.",
+        "Drag between guarded screen points. An already held button stays down.",
         "expectedForegroundWindowHandle:s startX:i startY:i endX:i endY:i button:s? durationMs:i? steps:i? startMonitorIndex:i? endMonitorIndex:i? expectedProcessId:i? expectedWindowTitle:s?"
     ),
     tool!(
         "window_drag",
         "WindowDragCommand",
         DesktopWrite,
-        "Drag between points relative to the initial window bounds.",
+        "Drag relative to the initial window bounds. An already held button stays down.",
         "windowHandle:s startX:i startY:i endX:i endY:i button:s? durationMs:i? steps:i? expectedProcessId:i? expectedWindowTitle:s?"
     ),
     tool!(
@@ -788,7 +867,9 @@ pub static TOOLS: &[Tool] = &[
 ];
 
 pub struct Agent {
+    pub(crate) capture: desktop::feedback::Cache,
     pub desktop: bool,
+    pub input: desktop::holds::Session,
     workspaces: Workspaces,
     operations: Arc<tokio::sync::Semaphore>,
     execution: Arc<tokio::sync::Mutex<()>>,
@@ -804,6 +885,8 @@ impl Agent {
     pub fn new(workspaces: Workspaces, desktop: bool) -> Self {
         Self {
             desktop,
+            capture: Default::default(),
+            input: Default::default(),
             workspaces,
             operations: Arc::new(tokio::sync::Semaphore::new(4)),
             execution: Arc::new(tokio::sync::Mutex::new(())),
@@ -846,11 +929,46 @@ impl Agent {
     }
 
     pub async fn execute(self: &Arc<Self>, tool: &'static Tool, args: Value) -> ToolResult {
+        self.execute_as(tool, args, self.input.owner()).await
+    }
+
+    pub async fn execute_as(
+        self: &Arc<Self>,
+        tool: &'static Tool,
+        args: Value,
+        owner: desktop::holds::Owner,
+    ) -> ToolResult {
+        self.execute_granted(tool, args, owner, None).await
+    }
+
+    pub(crate) async fn execute_granted(
+        self: &Arc<Self>,
+        tool: &'static Tool,
+        args: Value,
+        owner: desktop::holds::Owner,
+        capture_expiry: Option<desktop::feedback::Permit>,
+    ) -> ToolResult {
         if tool.access.desktop() && !self.desktop {
             return Err(ToolError::new(
                 "ACCESS_DENIED",
                 "Desktop tools are disabled",
             ));
+        }
+        if tool.hold() {
+            let mut pending = desktop::holds::Pending(Some(owner.clone()));
+            let guard = if matches!(tool.name, "key_down" | "mouse_down") {
+                Some(self.execution.clone().lock_owned().await)
+            } else {
+                None
+            };
+            let result = tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                desktop::holds::execute(&owner, tool, args)
+            })
+            .await
+            .map_err(|_| ToolError::new("INTERNAL_ERROR", "Input task failed"))?;
+            pending.0 = None;
+            return result;
         }
         if tool.command.starts_with("PowerShell") {
             return self
@@ -945,6 +1063,32 @@ impl Agent {
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _guard = guard;
+            if desktop::feedback::supported(tool.command)
+                && (capture_expiry.is_some() || args.get("autoScreenshot").is_some())
+            {
+                return desktop::feedback::execute(
+                    tool.command,
+                    args,
+                    &owner,
+                    &agent.capture,
+                    capture_expiry,
+                );
+            }
+            let legacy = if matches!(
+                tool.command,
+                "ScreenClickCommand"
+                    | "WindowClickCommand"
+                    | "ScreenScrollCommand"
+                    | "ScreenDragCommand"
+                    | "WindowDragCommand"
+                    | "UiPressKeyCommand"
+                    | "UiTypeTextCommand"
+                    | "FileDialogSetPathCommand"
+            ) {
+                Some(desktop::holds::legacy(&owner, tool.command, &args)?)
+            } else {
+                None
+            };
             match tool.command {
                 "AppResolveCommand" => agent.apps.execute(&agent.workspaces, tool.command, args),
                 command
@@ -954,7 +1098,7 @@ impl Agent {
                 {
                     uia::execute(tool.command, args)
                 }
-                _ if tool.access.desktop() => desktop::execute(tool.command, args),
+                _ if tool.access.desktop() => desktop::scoped(tool.command, args, legacy.as_ref()),
                 _ => agent.workspaces.execute(tool.command, args),
             }
         })
@@ -1005,6 +1149,30 @@ mod tests {
         let tool = TOOLS.iter().find(|tool| tool.name == name).unwrap();
         tool.validate_local(args.as_object().unwrap())?;
         agent.execute(tool, args).await
+    }
+
+    #[tokio::test]
+    async fn input_queued_down_is_fenced_on_cancel_and_release_all() {
+        let agent = Arc::new(Agent::new(Workspaces::new(vec![]).unwrap(), true));
+        let guard = agent.execution.lock().await;
+        let args = json!({"key":"F24","expectedForegroundWindowHandle":"0x0"});
+        let old = agent.input.owner();
+        {
+            let mut request = std::pin::pin!(call(&agent, "key_down", args.clone()));
+            assert!(futures_util::poll!(&mut request).is_pending());
+        }
+        let down = TOOLS.iter().find(|t| t.name == "key_down").unwrap();
+        assert_eq!(
+            desktop::holds::execute(&old, down, args.clone())
+                .unwrap_err()
+                .code(),
+            "HOLD_NOT_FOUND"
+        );
+        let mut request = std::pin::pin!(call(&agent, "key_down", args));
+        assert!(futures_util::poll!(&mut request).is_pending());
+        call(&agent, "release_all", json!({})).await.unwrap();
+        drop(guard);
+        assert_eq!(request.await.unwrap_err().code(), "HOLD_NOT_FOUND");
     }
 
     #[tokio::test]

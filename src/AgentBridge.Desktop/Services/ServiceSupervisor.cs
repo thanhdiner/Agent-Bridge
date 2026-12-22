@@ -47,6 +47,8 @@ public sealed class ServiceSupervisor : IAsyncDisposable
     private Process? _tunnelProcess;
     private string _deviceId = string.Empty;
     private string _internalToken = string.Empty;
+    private SharedGatewayProfile? _sharedProfile;
+    private bool _sharedCredentialRejected;
     private bool _stopping;
 
     public ServiceSupervisor(
@@ -88,6 +90,8 @@ public sealed class ServiceSupervisor : IAsyncDisposable
     public event Action<SupervisorSnapshot>? SnapshotChanged;
 
     public SupervisorSnapshot Current { get; private set; }
+    public bool IsSharedGateway => _sharedProfile is not null;
+    public bool IsSharedDevicePaired => _sharedProfile?.DeviceToken is not null;
 
     public async Task StartAsync(CancellationToken cancellationToken = default)
     {
@@ -95,9 +99,7 @@ public sealed class ServiceSupervisor : IAsyncDisposable
         try
         {
             Directory.CreateDirectory(_logsDirectory);
-            var identity = await _identityStore.LoadOrCreateAsync(cancellationToken);
-            _deviceId = identity.DeviceId;
-            _internalToken = await _tokenStore.LoadOrCreateAsync(cancellationToken);
+            await LoadConnectionProfileAsync(cancellationToken);
             _tunnelSettings = await _tunnelSettingsStore.LoadAsync(cancellationToken);
 
             Publish(Current with
@@ -157,6 +159,7 @@ public sealed class ServiceSupervisor : IAsyncDisposable
             _gatewayBackoff.Reset();
             _agentBackoff.Reset();
             _tunnelBackoff.Reset();
+            await LoadConnectionProfileAsync(cancellationToken);
             _tunnelSettings = await _tunnelSettingsStore.LoadAsync(cancellationToken);
             await EnsureGatewayAsync(cancellationToken);
             await EnsureAgentAsync(cancellationToken);
@@ -287,6 +290,15 @@ public sealed class ServiceSupervisor : IAsyncDisposable
 
     private async Task EnsureGatewayAsync(CancellationToken cancellationToken)
     {
+        if (_sharedProfile is { } shared)
+        {
+            var status = await ProbeGatewayAsync(cancellationToken) == GatewayProbeState.AgentBridge
+                ? new ManagedServiceStatus(ManagedServiceState.Running, "Shared Gateway online", shared.GatewayUrl, null, true, false)
+                : ErrorStatus("Shared Gateway unreachable", shared.GatewayUrl);
+            Publish(Current with { Gateway = status });
+            return;
+        }
+
         await CaptureExitedGatewayAsync();
 
         var probe = await ProbeGatewayAsync(cancellationToken);
@@ -424,6 +436,12 @@ public sealed class ServiceSupervisor : IAsyncDisposable
     {
         await CaptureExitedAgentAsync();
 
+        if (_sharedProfile is { DeviceToken: null })
+        {
+            Publish(Current with { Agent = StoppedStatus("Pair this computer to connect to your account.") });
+            return;
+        }
+
         if (string.IsNullOrWhiteSpace(_deviceId) || string.IsNullOrWhiteSpace(_internalToken))
         {
             Publish(Current with
@@ -457,6 +475,13 @@ public sealed class ServiceSupervisor : IAsyncDisposable
                 });
             }
 
+            return;
+        }
+
+        if (_sharedCredentialRejected)
+        {
+            await StopOwnedAgentAsync(cancellationToken);
+            Publish(Current with { Agent = ErrorStatus("Pairing revoked", "Open ChatGPT connection and unpair this computer, then pair it again.") });
             return;
         }
 
@@ -558,6 +583,12 @@ public sealed class ServiceSupervisor : IAsyncDisposable
 
     private async Task EnsureTunnelAsync(CancellationToken cancellationToken)
     {
+        if (_sharedProfile is not null)
+        {
+            Publish(Current with { Tunnel = StoppedStatus("No tunnel needed"), PublicTunnelUrl = string.Empty });
+            return;
+        }
+
         await CaptureExitedTunnelAsync();
 
         var gatewayProbe = await ProbeGatewayAsync(cancellationToken);
@@ -792,7 +823,7 @@ public sealed class ServiceSupervisor : IAsyncDisposable
             ["AGENTBRIDGE_MANAGED_RUNTIME"] = "1",
             ["Agent__DeviceId"] = _deviceId,
             ["Agent__DisplayName"] = Environment.MachineName,
-            ["Agent__GatewayUrl"] = _gatewayUrl,
+            ["Agent__GatewayUrl"] = _sharedProfile?.GatewayUrl ?? _gatewayUrl,
             ["FileAccess__AllowedRoots__0"] = @"F:\All Project\_Đang build",
             ["FileAccess__AllowedRoots__1"] = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
             ["FileAccess__AllowedRoots__2"] = @"F:\",
@@ -882,7 +913,7 @@ public sealed class ServiceSupervisor : IAsyncDisposable
         try
         {
             using var response = await _httpClient.GetAsync(
-                $"{_gatewayUrl}/healthz",
+                $"{_sharedProfile?.GatewayUrl ?? _gatewayUrl}/healthz",
                 cancellationToken);
 
             if (!response.IsSuccessStatusCode)
@@ -922,9 +953,11 @@ public sealed class ServiceSupervisor : IAsyncDisposable
 
         try
         {
-            using var response = await _httpClient.GetAsync(
-                $"{_gatewayUrl}/healthz/agent/{Uri.EscapeDataString(_deviceId)}",
-                cancellationToken);
+            using var request = _sharedProfile is { } shared
+                ? shared.CreateDeviceRequest(HttpMethod.Get)
+                : new HttpRequestMessage(HttpMethod.Get, $"{_gatewayUrl}/healthz/agent/{Uri.EscapeDataString(_deviceId)}");
+            using var response = await _httpClient.SendAsync(request, cancellationToken);
+            _sharedCredentialRejected = _sharedProfile is not null && response.StatusCode == HttpStatusCode.Unauthorized;
             if (!response.IsSuccessStatusCode)
                 return false;
 
@@ -938,6 +971,25 @@ public sealed class ServiceSupervisor : IAsyncDisposable
         {
             return false;
         }
+    }
+
+    private async Task LoadConnectionProfileAsync(CancellationToken cancellationToken)
+    {
+        _sharedProfile = SharedGatewayProfile.Load();
+        _sharedCredentialRejected = false;
+        if (_sharedProfile is { } shared)
+        {
+            _deviceId = shared.DeviceId ?? string.Empty;
+            _internalToken = shared.DeviceToken ?? string.Empty;
+        }
+        else
+        {
+            var identity = await _identityStore.LoadOrCreateAsync(cancellationToken);
+            _deviceId = identity.DeviceId;
+            _internalToken = await _tokenStore.LoadOrCreateAsync(cancellationToken);
+        }
+
+        Publish(Current with { GatewayUrl = _sharedProfile?.GatewayUrl ?? _gatewayUrl, DeviceId = _deviceId });
     }
 
     private bool IsGatewayPortInUse()

@@ -376,6 +376,9 @@ async fn session(
     let mut available = BTreeSet::new();
     let mut last_received = time::Instant::now();
     let mut jobs = JoinSet::<Value>::new();
+    // Dropping this table fences queued workers and releases all holds on
+    // disconnect, shutdown or transport failure, before any reconnect.
+    let mut inputs = std::collections::HashMap::<String, crate::desktop::holds::Session>::new();
     let permission_path = crate::setup::access_path();
     let full = || {
         sample.is_none()
@@ -387,6 +390,11 @@ async fn session(
     loop {
         while let Some(message) = frame(&mut buffer)? {
             match message["type"].as_u64() {
+                Some(1) if message["target"] == "CancelInput" => {
+                    if let Some(key) = message["arguments"][0].as_str() {
+                        inputs.remove(key);
+                    }
+                }
                 Some(1) if message["target"] == "ReceiveCommand" => {
                     let command = message["arguments"][0].clone();
                     if command["commandId"].as_str().is_none() {
@@ -398,7 +406,18 @@ async fn session(
                             ToolError::invalid("Device ID does not match"),
                         );
                         send_result(&mut socket, result).await?;
-                    } else if jobs.len() >= 4 {
+                    } else if jobs.len() >= 8
+                        || jobs.len() >= 4
+                            && !matches!(
+                                command["commandType"].as_str(),
+                                Some(
+                                    "ReleaseAllCommand"
+                                        | "KeyUpCommand"
+                                        | "MouseUpCommand"
+                                        | "HoldExtendCommand"
+                                )
+                            )
+                    {
                         let result = failure(
                             command["commandId"].clone(),
                             ToolError::new("COMMAND_CAPACITY_EXCEEDED", "Agent is busy"),
@@ -430,7 +449,11 @@ async fn session(
                             }
                         } else {
                             let agent = agent.clone();
-                            jobs.spawn(execute(agent, command));
+                            inputs.retain(|_, session| !session.idle());
+                            let owner = command["inputOwner"]
+                                .as_str()
+                                .map(|key| inputs.entry(key.to_owned()).or_default().owner());
+                            jobs.spawn(execute(agent, command, owner));
                         }
                     }
                 }
@@ -451,13 +474,14 @@ async fn session(
             Some(job) = jobs.join_next() => {
                 send_result(&mut socket, job.context("Agent task stopped")?).await?;
             }
-            _ = check_access.tick(), if sample.is_some() && supports_external => {
+            _ = check_access.tick(), if sample.is_some() => {
                 let allowed = full();
                 if allowed != was_full {
                     was_full = allowed;
                     if allowed {
                         refresh.reset_immediately();
                     } else {
+                        inputs.clear();
                         discovery.shutdown().await;
                         available.clear();
                         published.clear();
@@ -551,20 +575,55 @@ async fn execute_sample(sample: Arc<Agent>, device: String, command: Value) -> V
             ),
         );
     }
-    let result = execute(sample, command).await;
+    let result = execute(sample, command, None).await;
     if result["success"] == true && result["data"]["content"] == setup::SAMPLE_CONTENT {
         let _ = setup::record_smoke(&device);
     }
     result
 }
 
-async fn execute(agent: Arc<Agent>, command: Value) -> Value {
+async fn execute(
+    agent: Arc<Agent>,
+    mut command: Value,
+    owner: Option<crate::desktop::holds::Owner>,
+) -> Value {
     let id = command["commandId"].clone();
     let result: ToolResult = match TOOLS
         .iter()
         .find(|tool| command["commandType"] == tool.command)
     {
-        Some(tool) => agent.execute(tool, command).await,
+        Some(tool) if tool.hold() && owner.is_none() => {
+            Err(ToolError::invalid("Missing input session"))
+        }
+        Some(tool) => {
+            if tool.hold() {
+                let args = command.as_object_mut().unwrap();
+                for key in [
+                    "inputOwner",
+                    "inputExpiry",
+                    "commandId",
+                    "commandType",
+                    "deviceId",
+                ] {
+                    args.remove(key);
+                }
+            }
+            match owner {
+                Some(owner) => {
+                    let expiry = command
+                        .get_mut("captureExpiry")
+                        .and_then(|v| v.take().as_u64());
+                    let screen = command
+                        .as_object_mut()
+                        .and_then(|args| args.remove("screenCaptureGranted"))
+                        == Some(Value::Bool(true));
+                    let permit =
+                        expiry.map(|expiry| crate::desktop::feedback::Permit { expiry, screen });
+                    agent.execute_granted(tool, command, owner, permit).await
+                }
+                None => agent.execute(tool, command).await,
+            }
+        }
         None => Err(ToolError::new(
             "UNSUPPORTED_COMMAND",
             "This command is unavailable in the Rust Windows agent",

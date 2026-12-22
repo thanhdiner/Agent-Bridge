@@ -28,12 +28,17 @@ public static class DependencyInjection
         services.AddSingleton<ICommandDispatcher, SignalRCommandDispatcher>();
         services.AddSingleton<IExternalMcpRouter, ExternalMcpRouter>();
         services.AddSingleton<ChromeCdpClient>();
+        services.AddSingleton<ChromeCdpRelay>();
         services.AddSingleton<ExternalMcpCatalogCache>();
         services.AddSingleton<ToolVisibilityStore>();
         services.AddSingleton<LocalToolPrimitiveCache>();
-        services.AddHostedService<ExternalMcpCatalogWarmupService>();
-
         var config = configuration ?? new ConfigurationBuilder().Build();
+        var sharedSection = config.GetSection(SharedGatewayOptions.SectionName);
+        var sharedMode = sharedSection.GetValue<bool>(nameof(SharedGatewayOptions.Enabled));
+        services.AddOptions<SharedGatewayOptions>().Bind(sharedSection);
+        services.AddSingleton<SharedDeviceStore>();
+        if (sharedMode)
+            services.AddSharedPairingRateLimit();
 
         // 1. Bind options
         var securitySection = config.GetSection(SecurityOptions.SectionName);
@@ -194,7 +199,7 @@ public static class DependencyInjection
             .Bind(agentSecuritySection)
             .Validate(o =>
             {
-                if (!o.AuthenticationEnabled)
+                if (sharedMode || !o.AuthenticationEnabled)
                 {
                     return true;
                 }
@@ -307,7 +312,7 @@ public static class DependencyInjection
                 }
             });
 
-            var agentAuthEnabled = agentSecuritySection.GetValue<bool>("AuthenticationEnabled");
+            var agentAuthEnabled = sharedMode || agentSecuritySection.GetValue<bool>("AuthenticationEnabled");
             options.AddPolicy("AgentPolicy", policy =>
             {
                 if (agentAuthEnabled)

@@ -13,14 +13,50 @@ use crate::shared_store::Owner;
 
 #[derive(Clone, Deserialize)]
 pub struct Claims {
+    // Never accept a PIN binding from an external JWT.
+    #[serde(skip)]
+    pub pin_device: Option<String>,
+    #[serde(skip)]
+    pub capture_session: String,
+    #[serde(skip)]
+    pub capture_live: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    pub exp: u64,
     iss: String,
     sub: String,
     #[serde(default)]
     scope: String,
     gty: Option<String>,
+    email: Option<String>,
+    #[serde(default)]
+    email_verified: bool,
 }
 
 impl Claims {
+    pub(crate) fn for_pin(owner: &Owner, device: &str, exp: u64, scope: String) -> Self {
+        Self {
+            exp,
+            iss: owner.issuer.clone(),
+            sub: owner.subject.clone(),
+            scope,
+            gty: None,
+            email: None,
+            email_verified: false,
+            pin_device: Some(device.to_owned()),
+            capture_session: String::new(),
+            capture_live: None,
+        }
+    }
+    pub fn verified_email(&self) -> Option<&str> {
+        self.email.as_deref().filter(|email| {
+            self.email_verified
+                && email.len() <= 254
+                && email.contains('@')
+                && !email
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch.is_control())
+        })
+    }
+
     pub fn allows(&self, scope: &str) -> bool {
         self.scope
             .split_ascii_whitespace()

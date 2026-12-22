@@ -1,0 +1,68 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<style>body{margin:0;padding:12px;background:#102636;color:white;font:14px system-ui}
+img{display:block;max-width:100%;max-height:360px;margin:8px auto}
+button{font:inherit;padding:6px 10px;border-radius:6px}output{padding-left:8px}</style>
+<b>Window preview</b>
+<img alt="Window screenshot">
+<button disabled>Preview for 5 seconds</button><output>Waiting for image</output>
+<p>Only start if you want to share up to 10 more screenshots of this foreground window with ChatGPT.</p>
+<script>
+const img=document.querySelector("img"),btn=document.querySelector("button"),out=document.querySelector("output");
+let host,seq=0,version=0,active=false,target,ready=false,timer;
+const pending=new Map();
+function post(m){parent.postMessage({jsonrpc:"2.0",...m},host&&host!=="null"?host:"*")}
+function request(method,params){
+ return new Promise((resolve,reject)=>{
+  const id=++seq;
+  const timeout=setTimeout(()=>{pending.delete(id);reject(Error("Host timeout"))},10000);
+  pending.set(id,msg=>{clearTimeout(timeout);msg.error?reject(Error("Host denied request")):resolve(msg.result)});
+  post({method,params,id})
+ })
+}
+function stop(reason){
+ clearTimeout(timer);version++;active=false;
+ out.textContent=reason;btn.textContent="Preview for 5 seconds";btn.disabled=!ready||!target
+}
+function draw(result){
+ const png=result?.content?.find(b=>b.type==="image"&&b.mimeType==="image/png");
+ if(!png||result.isError)throw Error("Preview unavailable");
+ img.src="data:image/png;base64,"+png.data
+}
+addEventListener("message",e=>{
+ const m=e.data;
+ if(e.source!==parent||(host&&host!==e.origin)||m?.jsonrpc!=="2.0")return;
+ if(!m.method&&pending.has(m.id)){host=e.origin;pending.get(m.id)(m);pending.delete(m.id);return}
+ if(!host)return;
+ if(m.method==="ui/notifications/tool-result"){
+  target=null;stop("Paused");
+  try{
+   draw(m.params);
+   const {deviceId,windowHandle,processId}=m.params.structuredContent;
+   if(!deviceId||!windowHandle||!processId)throw Error("No preview target");
+   target={deviceId,windowHandle,previewPid:processId,maxWidth:960,maxHeight:600};
+   stop("Paused");
+  }catch(err){stop(err.message)}
+ }
+ if(m.method==="ui/resource-teardown"){stop("Closed");post({id:m.id,result:{}})}
+});
+btn.onclick=async()=>{
+ if(active)return stop("Stopped");
+ if(!ready||!target||document.hidden)return;
+ const id=++version;
+ active=true;btn.textContent="Stop";out.textContent="Capturing";
+ timer=setTimeout(()=>stop("Finished"),5000);
+ try{
+  for(let i=1;i<=10&&id===version;i++){
+   const r=await request("tools/call",{name:"window_screenshot",arguments:target});
+   if(id!==version)return;
+   draw(r);out.textContent="Frame "+i;
+   await new Promise(resolve=>setTimeout(resolve,500))
+  }
+ }catch(e){if(id===version)stop(e.message)}
+};
+addEventListener("pagehide",()=>stop("Paused"));
+document.addEventListener("visibilitychange",()=>{if(document.hidden)stop("Paused")});
+request("ui/initialize",{appInfo:{name:"Window preview",version:"1"},appCapabilities:{},protocolVersion:"2026-01-26"})
+.then(()=>{ready=true;post({method:"ui/notifications/initialized",params:{}});stop("Paused")})
+.catch(e=>stop(e.message));
+</script></html>

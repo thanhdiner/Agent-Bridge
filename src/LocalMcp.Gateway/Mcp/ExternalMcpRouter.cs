@@ -23,7 +23,8 @@ public sealed class ExternalMcpRouter : IExternalMcpRouter, IAsyncDisposable
         IOptions<ExternalMcpOptions> options,
         ExternalMcpCatalogCache catalogCache,
         ILoggerFactory loggerFactory,
-        ILogger<ExternalMcpRouter> logger)
+        ILogger<ExternalMcpRouter> logger,
+        ChromeCdpRelay? chromeRelay = null)
     {
         _logger = logger;
         _catalogCache = catalogCache;
@@ -39,7 +40,7 @@ public sealed class ExternalMcpRouter : IExternalMcpRouter, IAsyncDisposable
             .Where(pair => pair.Value.Enabled)
             .ToDictionary(
                 pair => pair.Key,
-                pair => new ExternalMcpServerSession(pair.Key, pair.Value, externalMcpOptions.FailureCooldownSeconds, loggerFactory),
+                pair => new ExternalMcpServerSession(pair.Key, pair.Value, externalMcpOptions.FailureCooldownSeconds, loggerFactory, chromeRelay),
                 StringComparer.OrdinalIgnoreCase);
 
         var cachedSnapshot = _catalogCache.Load();

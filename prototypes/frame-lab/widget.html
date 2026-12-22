@@ -1,0 +1,49 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<style>
+body{margin:0;padding:16px;font:14px system-ui;background:#102536;color:#ebf5fa;border-radius:14px}
+header,footer{display:flex;justify-content:space-between;align-items:center;gap:10px}
+b{font-size:16px}small{color:#a4cdc8}img{display:block;width:100%;max-width:480px;margin:16px auto;border-radius:10px}
+output{color:#5ee6c4}button{color:#eef;border:1px solid #779;background:transparent;padding:6px 12px;border-radius:14px}
+</style>
+<header><b>AgentBridge · Frame Lab</b><small>TEST IMAGES ONLY</small></header>
+<img alt="Waiting for frame"><footer><output>Connecting to host…</output><button disabled>Next image</button></footer>
+<script>
+const statusLine=document.querySelector('output'),view=document.querySelector('img'),next=document.querySelector('button');
+let seq=0,origin,frames=[],index=0,ready=false,busy=false;
+const pending=new Map();
+function send(message){parent.postMessage({jsonrpc:"2.0",...message},origin && origin!=="null"?origin:"*")}
+function rpc(method,params){
+ return new Promise((resolve,reject)=>{
+  const id=++seq;
+  const timeout=setTimeout(()=>{pending.delete(id);reject(Error("host timeout"))},5000);
+  pending.set(id,m=>{clearTimeout(timeout);m.error?reject(Error(m.error.message)):resolve(m.result)});
+  send({method,params,id});
+ });
+}
+async function show(){
+ if(!ready||busy||!frames.length)return;
+ busy=true;next.disabled=true;
+ const image=frames[index];
+ view.src="data:image/png;base64,"+image.data;
+ statusLine.textContent="Sending image "+(index+1);
+ try{
+  await rpc("ui/update-model-context",{content:[image]});
+  statusLine.textContent="Host accepted image "+(index+1)+" / "+frames.length;
+ }catch(e){statusLine.textContent="Context error · "+e.message}
+ busy=false;next.disabled=index+1>=frames.length;
+}
+next.onclick=()=>{index++;show()};
+addEventListener("message",e=>{
+ if(e.source!==parent||(origin&&e.origin!==origin))return;
+ const m=e.data;if(!m||m.jsonrpc!=="2.0")return;
+ if(pending.has(m.id)&&!m.method){
+  origin=e.origin;pending.get(m.id)(m);pending.delete(m.id);return;
+ }
+ if(m.method==="ui/notifications/tool-result"){
+  frames=m.params?._meta?.frames||[];index=0;show();
+ }
+});
+rpc("ui/initialize",{appInfo:{name:"AgentBridge Frame Lab",version:"0.1.0"},appCapabilities:{},protocolVersion:"2026-01-26"})
+.then(()=>{ready=true;send({method:"ui/notifications/initialized",params:{}});statusLine.textContent="Ready";show()})
+.catch(e=>statusLine.textContent="Initialization error · "+e.message);
+</script></html>

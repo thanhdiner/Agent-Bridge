@@ -45,7 +45,7 @@ Usage:
   agentbridge gateway [--config PATH] [--root PATH | --write-root PATH] [--desktop]
   agentbridge shared-server
   agentbridge pair --gateway-url HTTPS_URL
-  agentbridge setup
+  agentbridge setup [--pair HTTPS_URL]
   agentbridge compat [--config PATH] [--gateway-url URL]
   agentbridge catalog [--config PATH] [--gateway-url URL]
   agentbridge gui [--config PATH] [--gateway-url URL] [--hidden] [--host-shared]
@@ -92,6 +92,8 @@ async fn run() -> Result<()> {
     let mut mode = if interactive { "gui" } else { "stdio" }.to_owned();
     if let Some(first) = args.peek().and_then(|arg| arg.to_str()) {
         match first {
+            #[cfg(feature = "dev-capture")]
+            "capture-fixture" => return desktop::feedback::fixture_worker().await,
             "--help" | "-h" => {
                 print!("{HELP}");
                 return Ok(());
@@ -109,8 +111,15 @@ async fn run() -> Result<()> {
             }
             "setup" => {
                 args.next();
-                anyhow::ensure!(args.next().is_none(), "Use setup without arguments");
-                return setup::run();
+                let Some(flag) = args.next() else {
+                    return setup::run(None);
+                };
+                let endpoint = args.next().and_then(|arg| arg.into_string().ok());
+                anyhow::ensure!(
+                    flag == "--pair" && endpoint.is_some() && args.next().is_none(),
+                    "Use setup or setup --pair HTTPS_URL"
+                );
+                return setup::run(endpoint.as_deref());
             }
             "mcp" | "stdio" | "gateway" | "compat" | "catalog" | "gui" | "pair" => {
                 mode = first.to_owned();

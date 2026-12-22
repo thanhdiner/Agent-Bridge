@@ -77,3 +77,4 @@ Preset cấp Access Token tối đa cấu hình **24 giờ**, và cho phép vòn
 | Denied, thiếu scope hoặc không thấy tool | Kiểm tra **Application Access → User-Delegated Access**, bốn quyền của client, quyền người dùng khi dùng RBAC, rồi authorize lại. Kiểm tra máy đã ghép, Full Access và trạng thái provider trong Wizard. |
 | Không đăng nhập được hoặc báo connection disabled | Kiểm tra đang dùng đúng tenant và người dùng đúng connection; bật ứng dụng trong tab **Applications** của connection. |
 | Hết phiên sớm | Kiểm tra `offline_access`, **Refresh Token** grant, hai lifetime và lần đổi token thực tế. Nếu vừa đổi preset hoặc nhận `invalid_grant`, thử kết nối lại bằng tài khoản Auth0 đã ghép. |
+

@@ -39,7 +39,7 @@ public sealed class AppLaunchTools
         Destructive = false,
         Idempotent = false,
         OpenWorld = true),
-     Description("Launches one allowlisted or allowed-root Windows GUI .exe directly without a shell. Arguments are passed as an array. Optionally waits for a new or title-changed top-level window. Does not elevate. Requires dev:execute scope.")]
+     Description("Launches one allowlisted or allowed-root Windows GUI .exe directly without a shell. For installed applications identified by name, such as telegram or chrome, use app_open(appId) to resolve and open them. Bare executable names work only for allowlisted Windows system applications. Arguments are passed as an array. Optionally waits for a new or title-changed top-level window. Does not elevate. Requires dev:execute scope.")]
     public async Task<CallToolResult> LaunchAppAsync(
         [Description("Optional internal target device id. Omit to use the active desktop agent."), Optional, DefaultParameterValue(null)] string? deviceId,
         [Description("Absolute .exe path inside AllowedRoots, an exact allowlisted path, or an allowlisted Windows system executable name")] string executable,

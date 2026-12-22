@@ -19,6 +19,7 @@ use windows::{
 
 use crate::gui::{control, read, scale, send, utf16};
 const CLASS: PCWSTR = w!("AgentBridgeRustSetupWindow");
+const PAIRING_CLASS: PCWSTR = w!("AgentBridgeRustPairingWindow");
 const TICK: usize = 1;
 const INSTALL: u16 = 101;
 const DOWNLOAD: u16 = 102;
@@ -83,11 +84,41 @@ pub fn launch() -> Result<()> {
     Ok(())
 }
 
-pub fn run() -> Result<()> {
+pub fn launch_pairing(endpoint: &str) -> Result<()> {
+    let endpoint = shared_profile::gateway_origin(endpoint)
+        .context("Để ghép máy, nhập địa chỉ Gateway HTTPS gốc ở Tổng quan")?;
+    if let Some(host) = load_host()?
+        && host.origin()? == endpoint
+    {
+        return launch();
+    }
+    Command::new(env::current_exe()?)
+        .args(["setup", "--pair", endpoint.as_str()])
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .spawn()
+        .context("Không mở được cửa sổ Ghép máy")?;
+    Ok(())
+}
+
+pub fn run(pairing_endpoint: Option<&str>) -> Result<()> {
     crate::desktop::enable_physical_coordinates();
-    let lock = data::rust_data().join("instance-locks/setup-wizard.lock");
+    let pairing_endpoint = pairing_endpoint
+        .map(shared_profile::gateway_origin)
+        .transpose()?;
+    let class_name = if pairing_endpoint.is_some() {
+        PAIRING_CLASS
+    } else {
+        CLASS
+    };
+    let lock = data::rust_data()
+        .join("instance-locks")
+        .join(if pairing_endpoint.is_some() {
+            "pairing-window.lock"
+        } else {
+            "setup-wizard.lock"
+        });
     let Some(_owner) = crate::lifecycle::try_lock(&lock)? else {
-        if let Ok(window) = unsafe { FindWindowW(CLASS, None) } {
+        if let Ok(window) = unsafe { FindWindowW(class_name, None) } {
             unsafe {
                 let _ = ShowWindow(window, SW_RESTORE);
                 let _ = SetForegroundWindow(window);
@@ -98,7 +129,7 @@ pub fn run() -> Result<()> {
     let module: HINSTANCE = unsafe { GetModuleHandleW(None)? }.into();
     let class = WNDCLASSW {
         hInstance: module,
-        lpszClassName: CLASS,
+        lpszClassName: class_name,
         lpfnWndProc: Some(proc),
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
         hbrBackground: unsafe {
@@ -114,8 +145,12 @@ pub fn run() -> Result<()> {
     let window = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
-            CLASS,
-            w!("AgentBridge Rust — Self-host Setup"),
+            class_name,
+            if pairing_endpoint.is_some() {
+                w!("AgentBridge Rust — Ghép máy")
+            } else {
+                w!("AgentBridge Rust — Self-host Setup")
+            },
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -127,7 +162,7 @@ pub fn run() -> Result<()> {
             None,
         )?
     };
-    let view = match View::new(window, module, dpi) {
+    let view = match View::new(window, module, dpi, pairing_endpoint.as_ref()) {
         Ok(view) => view,
         Err(error) => {
             unsafe {
@@ -257,12 +292,28 @@ struct View {
     refresh_until: Option<Instant>,
     public_ready: bool,
     blocked: bool,
+    pairing_only: bool,
 }
 
 impl View {
-    fn new(window: HWND, module: HINSTANCE, dpi: i32) -> Result<Self> {
-        let mut draft = load_draft()?;
-        let host = load_host()?;
+    fn new(
+        window: HWND,
+        module: HINSTANCE,
+        dpi: i32,
+        pairing_endpoint: Option<&Url>,
+    ) -> Result<Self> {
+        let pairing_only = pairing_endpoint.is_some();
+        let (mut draft, host) = if let Some(endpoint) = pairing_endpoint {
+            (
+                Draft {
+                    public_origin: endpoint.to_string(),
+                    ..Draft::default()
+                },
+                None,
+            )
+        } else {
+            (load_draft()?, load_host()?)
+        };
         if let Some(saved) = &host {
             draft.public_origin.clone_from(&saved.public_origin);
             draft.issuer.clone_from(&saved.issuer);
@@ -480,7 +531,11 @@ impl View {
 
         section.set(Some(3));
         label(
-            "1. Hoàn tất đăng nhập OAuth trong ChatGPT web. Full MCP cần workspace Business, Enterprise hoặc Edu và quyền tạo plugin MCP. Đăng nhập bằng người dùng Auth0 được phép.",
+            if pairing_only {
+                "1. Mở AgentBridge Shared trong ChatGPT và đăng nhập OAuth bằng tài khoản muốn ghép với máy này."
+            } else {
+                "1. Hoàn tất đăng nhập OAuth trong ChatGPT web. Full MCP cần workspace Business, Enterprise hoặc Edu và quyền tạo plugin MCP. Đăng nhập bằng người dùng Auth0 được phép."
+            },
             18,
             54,
             742,
@@ -489,6 +544,9 @@ impl View {
         button("Mở ChatGPT", CHATGPT, 18, 110, 130)?;
         button("Hướng dẫn plugin", CHATGPT_HELP, 156, 110, 147)?;
         button("Sao chép URL /mcp", COPY_PAIR_URL, 311, 110, 165)?;
+        if let Some(endpoint) = pairing_endpoint {
+            label(endpoint.as_str(), 18, 145, 742, 20)?;
+        }
         label(
             "2. Tạo mã ghép rồi gọi device_pair trong ChatGPT. Mã ghép có hạn 5 phút.",
             18,
@@ -503,7 +561,11 @@ impl View {
         let confirm_code = field("", ES_PASSWORD as u32, 206, 185, 250, 389)?;
         button("Xác nhận ghép máy", CONFIRM, 582, 248, 177)?;
         label(
-            "3. Khi agent online, gọi device_list để kiểm tra. Bạn có thể thử đọc hello.txt trước khi bật Full Access.",
+            if pairing_only {
+                "3. Sau khi xác nhận, xem trạng thái ở trang Tổng quan hoặc gọi device_list trong ChatGPT."
+            } else {
+                "3. Khi agent online, gọi device_list để kiểm tra. Bạn có thể thử đọc hello.txt trước khi bật Full Access."
+            },
             18,
             300,
             742,
@@ -545,8 +607,10 @@ impl View {
         button("Chạy lại Gateway", RESTART_HOST, 298, 436, 151)?;
         button("Tiếp tục", NEXT, 647, 436, 112)?;
         let feedback = label("Chọn một bước để bắt đầu.", 18, 472, 742, 44)?;
-        let paired = shared_profile::Profile::load()?
-            .is_some_and(|profile| profile.setup_workspace.is_some());
+        let profile = shared_profile::Profile::load()?;
+        let paired = profile
+            .as_ref()
+            .is_some_and(|profile| pairing_only || profile.setup_workspace.is_some());
 
         let mut view = Self {
             window,
@@ -559,7 +623,7 @@ impl View {
             confirm_code,
             feedback,
             pages: pages.into_inner(),
-            page: 0,
+            page: if pairing_only { 3 } else { 0 },
             progress,
             ngrok_api_token,
             auth0_api_token,
@@ -575,12 +639,24 @@ impl View {
             job: None,
             check_again: Instant::now(),
             refresh_until: None,
-            public_ready: false,
-            blocked: data::rust_data().join("shared-host.json").exists()
-                || shared_profile::Profile::load()?
-                    .is_some_and(|profile| profile.setup_workspace.is_none()),
+            public_ready: pairing_only,
+            blocked: !pairing_only
+                && (data::rust_data().join("shared-host.json").exists()
+                    || profile
+                        .as_ref()
+                        .is_some_and(|profile| profile.setup_workspace.is_none())),
+            pairing_only,
         };
-        if view.blocked {
+        if pairing_only {
+            if let Some(profile) = profile {
+                view.status(&format!(
+                    "Máy đã ghép với {}. Xem tài khoản đã ghép trong Tổng quan.",
+                    profile.gateway_url
+                ));
+            } else {
+                view.status("Chọn Tạo mã ghép để bắt đầu.");
+            }
+        } else if view.blocked {
             view.status("Tìm thấy cấu hình self-host hoặc pairing cũ. Wizard không thay thế; dùng Windows user riêng để thiết lập mới.");
         } else {
             view.page = draft.resume_page(host.is_some(), paired);
@@ -592,7 +668,9 @@ impl View {
                 );
             }
         }
-        view.describe_access();
+        if !pairing_only {
+            view.describe_access();
+        }
         view.show_page();
         Ok(view)
     }
@@ -614,15 +692,24 @@ impl View {
             "Kết nối ChatGPT và ghép máy",
             "Full Access trên Windows",
         ];
-        set(
-            self.progress,
-            &format!(
+        let title = if self.pairing_only {
+            for id in [PREVIOUS, CHECK, RESTART_HOST, NEXT] {
+                if let Ok(control) = unsafe { GetDlgItem(Some(self.window), id as i32) } {
+                    unsafe {
+                        let _ = ShowWindow(control, SW_HIDE);
+                    }
+                }
+            }
+            titles[3].to_owned()
+        } else {
+            format!(
                 "Bước {} / {}   ·   {}",
                 self.page + 1,
                 titles.len(),
                 titles[self.page]
-            ),
-        );
+            )
+        };
+        set(self.progress, &title);
         for (index, controls) in self.pages.iter().enumerate() {
             for control in controls {
                 unsafe {
@@ -863,7 +950,9 @@ impl View {
                 return Ok(());
             }
             COPY | COPY_CHATGPT_URL | COPY_PLUGIN_URL | COPY_PAIR_URL => {
-                let base = if matches!(id, COPY_CHATGPT_URL | COPY_PAIR_URL) {
+                let base = if self.pairing_only {
+                    shared_profile::gateway_origin(&read(self.endpoint))?
+                } else if matches!(id, COPY_CHATGPT_URL | COPY_PAIR_URL) {
                     load_host()?
                         .context("Lưu và chạy Gateway trước khi sao chép URL kết nối ChatGPT.")?
                         .origin()?
@@ -1095,17 +1184,26 @@ impl View {
                 self.start(async move { Ok(Reply::Checked(device_status(&host).await?)) });
             }
             PAIR if self.public_ready && self.pending.is_none() => {
-                let host = load_host()?.context("Chưa có cấu hình self-host.")?;
                 ensure!(
                     shared_profile::Profile::load()?.is_none(),
-                    "Máy đã ghép. Chạy Kiểm tra lại."
+                    "Máy đã ghép."
                 );
+                let endpoint = read(self.endpoint);
+                let host = if self.pairing_only {
+                    None
+                } else {
+                    Some(load_host()?.context("Chưa có cấu hình self-host.")?)
+                };
                 self.status("Đang tạo mã ghép máy…");
                 self.start(async move {
-                    public_ready(&host).await?;
-                    let workspace = sample_workspace()?;
+                    let (endpoint, workspace) = if let Some(host) = host {
+                        public_ready(&host).await?;
+                        (host.public_origin, Some(sample_workspace()?))
+                    } else {
+                        (endpoint, None)
+                    };
                     Ok(Reply::Pairing(Arc::new(
-                        shared_profile::begin(&host.public_origin, Some(workspace)).await?,
+                        shared_profile::begin(&endpoint, workspace).await?,
                     )))
                 });
             }
@@ -1207,11 +1305,16 @@ impl View {
                 Ok(Reply::Confirmed) => {
                     self.clear_pair();
                     self.paired = true;
-                    self.page = 4;
-                    self.show_page();
                     self.public_ready = false;
-                    self.refresh_until = Some(now + Duration::from_secs(120));
-                    self.status("Đã ghép thật. Đang đợi supervisor khởi động agent.");
+                    if self.pairing_only {
+                        crate::gui::notify_pairing_completed();
+                        self.status("Đã ghép máy. Xem kết nối Windows Agent trên trang Tổng quan.");
+                    } else {
+                        self.page = 4;
+                        self.show_page();
+                        self.refresh_until = Some(now + Duration::from_secs(120));
+                        self.status("Đã ghép thật. Đang đợi supervisor khởi động agent.");
+                    }
                 }
                 Ok(Reply::NgrokDomain(domain)) => {
                     self.show_origin(domain.as_str());
@@ -1256,8 +1359,12 @@ impl View {
         }
         if self.pending.as_ref().is_some_and(|pair| pair.expired()) {
             self.clear_pair();
-            self.public_ready = false;
-            self.status("Mã cũ đã hết hạn. Chọn Kiểm tra kết nối rồi tạo mã mới.");
+            self.public_ready = self.pairing_only;
+            self.status(if self.pairing_only {
+                "Mã cũ đã hết hạn. Chọn Tạo mã ghép để lấy mã mới."
+            } else {
+                "Mã cũ đã hết hạn. Chọn Kiểm tra kết nối rồi tạo mã mới."
+            });
             self.buttons();
         }
         if self.job.is_none()

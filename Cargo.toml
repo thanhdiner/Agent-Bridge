@@ -9,6 +9,10 @@ description = "Native Windows MCP agent for AgentBridge"
 name = "agentbridge"
 path = "rust/main.rs"
 
+[features]
+dev-capture = []
+dev-live-preview = ["dev-capture"]
+
 [dependencies]
 anyhow = "1"
 arboard = { version = "3.7", default-features = false }
@@ -39,6 +43,16 @@ url = "2.5"
 uuid = { version = "1", features = ["v4"] }
 zeroize = { version = "1", features = ["derive"] }
 windows = { version = "0.62", features = [
+    "Foundation",
+    "Graphics_Capture",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+    "Win32_System_Performance",
+    "Win32_System_ProcessStatus",
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",

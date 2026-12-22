@@ -22,7 +22,7 @@ mod provider;
 mod tunnel;
 #[path = "setup_window.rs"]
 mod window;
-pub use window::{launch, run};
+pub use window::{launch, launch_pairing, run};
 
 pub const SAMPLE_FILE: &str = "hello.txt";
 pub const SAMPLE_CONTENT: &str = "AgentBridge read-only setup OK";

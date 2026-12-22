@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using LocalMcp.Gateway;
 using LocalMcp.Gateway.Licensing;
+using LocalMcp.Gateway.Security;
 using System.Text.Json;
 using Microsoft.AspNetCore.SignalR;
 using LocalMcp.Contracts.Commands;
@@ -20,6 +21,7 @@ public sealed class SignalRCommandDispatcher : ICommandDispatcher
     private readonly IDeviceResolver _deviceResolver;
     private readonly IDeviceActivationStore _deviceActivationStore;
     private readonly ILicenseGate _licenseGate;
+    private readonly SharedDeviceStore? _sharedDevices;
     private readonly IHubContext<AgentHub> _hubContext;
     private readonly ILogger<SignalRCommandDispatcher> _logger;
 
@@ -31,7 +33,8 @@ public sealed class SignalRCommandDispatcher : ICommandDispatcher
         IDeviceActivationStore deviceActivationStore,
         ILicenseGate licenseGate,
         IHubContext<AgentHub> hubContext,
-        ILogger<SignalRCommandDispatcher> logger)
+        ILogger<SignalRCommandDispatcher> logger,
+        SharedDeviceStore? sharedDevices = null)
     {
         _registry = registry;
         _deviceResolver = deviceResolver;
@@ -39,6 +42,7 @@ public sealed class SignalRCommandDispatcher : ICommandDispatcher
         _licenseGate = licenseGate;
         _hubContext = hubContext;
         _logger = logger;
+        _sharedDevices = sharedDevices;
     }
 
     public async Task<CommandResult<TResult>> SendAsync<TResult>(
@@ -64,8 +68,7 @@ public sealed class SignalRCommandDispatcher : ICommandDispatcher
 
         _logger.LogInformation("Attempting to dispatch command {CommandId} to device {DeviceId}", commandId, deviceId);
 
-        var activation = _deviceActivationStore.GetByDeviceId(deviceId);
-        if (activation is not { Activated: true })
+        if (_sharedDevices?.Enabled != true && _deviceActivationStore.GetByDeviceId(deviceId) is not { Activated: true })
         {
             _logger.LogWarning("Device {DeviceId} is not activated, rejecting command {CommandId}", deviceId, commandId);
             return new CommandResult<TResult>
@@ -78,7 +81,8 @@ public sealed class SignalRCommandDispatcher : ICommandDispatcher
             };
         }
 
-        var license = _licenseGate.Evaluate(deviceId);
+        // Shared mode authorizes enrolled devices through the owner-scoped resolver.
+        var license = _sharedDevices?.Enabled == true ? LicenseDecision.Allow() : _licenseGate.Evaluate(deviceId);
         if (!license.Allowed)
         {
             _logger.LogWarning(
@@ -124,7 +128,7 @@ public sealed class SignalRCommandDispatcher : ICommandDispatcher
 
         // 3. Create TaskCompletionSource
         var tcs = new TaskCompletionSource<CommandResult<JsonElement>>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var pendingCommand = new PendingCommand(deviceId, tcs);
+        var pendingCommand = new PendingCommand(deviceId, connectionId, tcs);
 
         if (!_pendingCommands.TryAdd(commandId, pendingCommand))
         {
@@ -206,10 +210,19 @@ public sealed class SignalRCommandDispatcher : ICommandDispatcher
         }
     }
 
-    public void CompleteCommand(Guid commandId, CommandResult<JsonElement> result)
+    public void CompleteCommand(Guid commandId, CommandResult<JsonElement> result) =>
+        CompleteCommandCore(commandId, result, null);
+
+    public void CompleteCommandFromConnection(Guid commandId, CommandResult<JsonElement> result, string connectionId) =>
+        CompleteCommandCore(commandId, result, connectionId);
+
+    private void CompleteCommandCore(Guid commandId, CommandResult<JsonElement> result, string? connectionId)
     {
         if (_pendingCommands.TryGetValue(commandId, out var pending))
         {
+            if (connectionId is not null && pending.ConnectionId != connectionId)
+                return;
+
             if (pending.Tcs.TrySetResult(result))
             {
                 _logger.LogInformation("Completed command {CommandId}", commandId);
@@ -225,10 +238,17 @@ public sealed class SignalRCommandDispatcher : ICommandDispatcher
         }
     }
 
-    public void CancelPendingCommandsForDevice(string deviceId)
+    public void CancelPendingCommandsForDevice(string deviceId) =>
+        CancelPendingCommands(deviceId, null);
+
+    public void CancelPendingCommandsForConnection(string connectionId, string deviceId) =>
+        CancelPendingCommands(deviceId, connectionId);
+
+    private void CancelPendingCommands(string deviceId, string? connectionId)
     {
         var targetCommandIds = _pendingCommands
             .Where(kvp => string.Equals(kvp.Value.DeviceId, deviceId, StringComparison.OrdinalIgnoreCase))
+            .Where(kvp => connectionId is null || kvp.Value.ConnectionId == connectionId)
             .Select(kvp => kvp.Key)
             .ToList();
 
@@ -251,6 +271,7 @@ public sealed class SignalRCommandDispatcher : ICommandDispatcher
 
     private sealed record PendingCommand(
         string DeviceId,
+        string ConnectionId,
         TaskCompletionSource<CommandResult<JsonElement>> Tcs
     );
 }
