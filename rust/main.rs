@@ -4,6 +4,7 @@ mod chrome_workflows;
 mod compat;
 mod control_center;
 mod desktop;
+mod efficiency;
 mod http_limits;
 mod dev_sessions;
 #[cfg(feature = "dev-execution")]

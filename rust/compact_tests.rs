@@ -261,3 +261,151 @@ async fn compact_file_pages_preserve_paths() {
         }
     }
 }
+
+#[tokio::test]
+#[ignore = "Private local benchmark, HWND and process ID required. No image or OCR content is printed."]
+async fn efficiency_desktop_bench() {
+    desktop::enable_physical_coordinates();
+    let hwnd = std::env::var("AB_TEST_AGY_HWND").unwrap();
+    let pid = std::env::var("AB_TEST_AGY_PID")
+        .unwrap()
+        .parse::<u32>()
+        .unwrap();
+    let a = Arc::new(Agent::new(Workspaces::new(vec![]).unwrap(), true));
+    let tree = json!({"windowHandle":hwnd,"expectedProcessId":pid,"compact":true,"maxDepth":12,"cacheMs":3000});
+    let trigger = json!({"windowHandle":hwnd,"expectedProcessId":pid,"controlType":"Button","timeoutMs":2000});
+    let screen = json!({"x":20,"y":40,"width":800,"height":450});
+    for (label, tool, mut args) in [
+        ("ui-cache", "ui_tree", tree),
+        (
+            "windows-cache",
+            "window_list",
+            json!({"compact":true,"cacheMs":3000}),
+        ),
+        ("wait", "wait_for", trigger.clone()),
+        ("rgb", "screen_screenshot", screen.clone()),
+        ("gray", "screen_screenshot", screen.clone()),
+        ("ocr", "screen_screenshot", screen.clone()),
+        ("diff", "screen_screenshot", screen),
+    ] {
+        if label == "gray" {
+            args["grayscale"] = json!(true);
+        }
+        if label == "ocr" {
+            args["ocr"] = json!("only");
+        }
+        if label == "diff" {
+            args["diff"] = json!(true);
+        }
+        let mut times = vec![];
+        let mut bytes = 0;
+        for i in 0..6 {
+            let t = Instant::now();
+            let v = read(&a, tool, args.clone()).await.unwrap();
+            if label == "ocr" {
+                assert!(v["text"].is_string() && v.get("pngBase64").is_none());
+                if i == 0 {
+                    eprintln!("OCR chars={}", v["text"].as_str().unwrap().chars().count());
+                }
+            }
+            if label.ends_with("cache") {
+                assert_eq!(v["cacheHit"], i > 0);
+            }
+            bytes = serde_json::to_vec(&crate::shared::success(v))
+                .unwrap()
+                .len();
+            if i > 0 {
+                times.push(t.elapsed().as_micros())
+            } else if label.ends_with("cache") {
+                eprintln!("{label} cold={}us", t.elapsed().as_micros())
+            }
+        }
+        times.sort();
+        eprintln!("{label} {bytes}B p50={}us", times[2]);
+        if label.ends_with("cache") {
+            args["refresh"] = json!(true);
+            assert_eq!(read(&a, tool, args).await.unwrap()["cacheHit"], false);
+        }
+    }
+    let window = read(
+        &a,
+        "wait_for",
+        json!({"windowHandle":hwnd,"expectedProcessId":pid,"timeoutMs":2000}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(window["windowFound"], true);
+    let args = json!({"compact":true,"cacheMs":2000,"maxWindows":2});
+    let _ = read(&a, "window_list", args.clone()).await.unwrap();
+    let tool = TOOLS.iter().find(|t| t.name == "window_list").unwrap();
+    let other = desktop::holds::Session::default();
+    assert_eq!(
+        a.execute_as(tool, args, other.owner()).await.unwrap()["cacheHit"],
+        false
+    );
+    let expiry = json!({"compact":true,"cacheMs":30,"maxWindows":3});
+    assert_eq!(
+        read(&a, "window_list", expiry.clone()).await.unwrap()["cacheHit"],
+        false
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    assert_eq!(
+        read(&a, "window_list", expiry).await.unwrap()["cacheHit"],
+        false
+    );
+    let mut missing = trigger;
+    missing["name"] = json!("zzz-nonexistent-compact-fixture");
+    missing["timeoutMs"] = json!(150);
+    let err = read(&a, "wait_for", missing).await.unwrap_err();
+    assert_eq!(err.code(), "UI_WAIT_TIMEOUT");
+}
+
+#[tokio::test]
+#[ignore = "Direct read-only desktop timings with the selected Antigravity HWND"]
+async fn efficiency_round_trip() {
+    desktop::enable_physical_coordinates();
+    let hwnd = std::env::var("AB_TEST_AGY_HWND").unwrap();
+    let pid = std::env::var("AB_TEST_AGY_PID")
+        .unwrap()
+        .parse::<u32>()
+        .unwrap();
+    let a = Arc::new(Agent::new(Workspaces::new(vec![]).unwrap(), true));
+    let list = json!({"compact":true,"processName":"Antigravity","cacheMs":3000});
+    let tree = json!({"windowHandle":hwnd,"expectedProcessId":pid,"compact":true,"maxDepth":12,"cacheMs":3000});
+    let crop = json!({"x":20,"y":40,"width":800,"height":450,"compact":true});
+    let mut previous = None;
+    for mode in ["legacy", "cold", "repeat"] {
+        let mut rounds = vec![];
+        for _ in 0..5 {
+            let mut w = list.clone();
+            let mut t = tree.clone();
+            let mut c = crop.clone();
+            if mode == "legacy" {
+                w = json!({});
+                t = json!({"windowHandle":hwnd,"expectedProcessId":pid,"maxDepth":12});
+                c = json!({});
+            } else if mode == "cold" {
+                w["refresh"] = json!(true);
+                t["refresh"] = json!(true);
+            } else {
+                c["ifFrameHash"] = previous.clone().unwrap();
+            }
+            let start = Instant::now();
+            let mut total = 0;
+            let mut same = false;
+            for (name, args) in [("window_list", w), ("ui_tree", t), ("screen_screenshot", c)] {
+                let data = read(&a, name, args).await.unwrap();
+                if name == "screen_screenshot" {
+                    previous = Some(data["frameHash"].clone());
+                    same = data["unchanged"] == true;
+                }
+                total += serde_json::to_vec(&crate::shared::success(data))
+                    .unwrap()
+                    .len();
+            }
+            rounds.push((start.elapsed().as_micros(), total, same));
+        }
+        rounds.sort();
+        eprintln!("round={mode} p50={:?} (us,bytes,unchanged)", rounds[2]);
+    }
+}

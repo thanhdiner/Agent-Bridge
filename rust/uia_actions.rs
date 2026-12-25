@@ -802,9 +802,16 @@ fn wait(
     let start = Instant::now();
     let deadline = start + Duration::from_millis(duration as u64);
     let mut initial_value: Option<String> = None;
+    let identity = desktop::pid(window);
     for poll in 1.. {
+        desktop::guard_pid(window, Some(identity))?;
         let root = unsafe { automation.ElementFromHandle(window) }.map_err(failed)?;
-        let result = select(automation, &root, selector);
+        let result = select_checked(
+            automation,
+            &root,
+            selector,
+            input["strictWait"] == true && condition == "not-exists",
+        );
         let mut observed = match result {
             Ok((element, mut node)) => {
                 verify_target(&element, window)?;

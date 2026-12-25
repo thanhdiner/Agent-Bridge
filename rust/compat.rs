@@ -241,10 +241,10 @@ impl ServerHandler for Bridge {
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         self.refresh_catalog().await?;
-        let tools = self
+        let mut tools = self
             .catalog
             .read()
             .await
@@ -257,6 +257,7 @@ impl ServerHandler for Bridge {
                     .collect()
             })
             .unwrap_or_default();
+        crate::efficiency::catalog(&mut tools, crate::efficiency::options(&context.meta));
         Ok(ListToolsResult::with_all_items(tools))
     }
 
@@ -265,7 +266,22 @@ impl ServerHandler for Bridge {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        let start = std::time::Instant::now();
+        let key = crate::efficiency::owner(&format!("compat:{:p}", self));
+        let name = request.name.clone();
+        let max = crate::efficiency::limit(crate::efficiency::options(&context.meta))?;
+        let _active = crate::efficiency::Activity::start(key, &name);
         let call = async {
+            if name == "agent_stats" {
+                return Ok(crate::efficiency::report(
+                    key,
+                    request
+                        .arguments
+                        .as_ref()
+                        .and_then(|a| a.get("summary"))
+                        .is_some_and(|v| v == true),
+                ));
+            }
             let index = match self.route(&request.name).await {
                 Some(index) => index,
                 None => {
@@ -285,7 +301,7 @@ impl ServerHandler for Bridge {
             _ = context.ct.cancelled() => Ok(CallToolResult::structured_error(json!({
                 "code":"COMMAND_CANCELLED","message":"MCP client cancelled the call"
             })).into()),
-            result = call => result,
+            result = call => result.map(|r|crate::efficiency::finish(key,&name,start,max,r)),
         }
     }
 }
@@ -307,6 +323,14 @@ pub fn http_client(base: &Url) -> Result<Client> {
     let mut http = Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .redirect(redirect::Policy::none());
+    if std::env::var("AGENTBRIDGE_HTTP_LIMITS").as_deref() == Ok("1") {
+        http = http
+            .pool_idle_timeout(Duration::from_secs(300))
+            .pool_max_idle_per_host(8)
+            .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(30))
+            .tcp_keepalive_interval(Duration::from_secs(30));
+    }
     if loopback(base) {
         http = http.no_proxy();
     }
@@ -323,14 +347,6 @@ pub fn validate_url(text: &str) -> Result<Url> {
             && url.fragment().is_none(),
         "Gateway base URL cannot contain credentials, a query, or a fragment"
     );
-    if std::env::var("AGENTBRIDGE_HTTP_LIMITS").as_deref() == Ok("1") {
-        http = http
-            .pool_idle_timeout(Duration::from_secs(300))
-            .pool_max_idle_per_host(8)
-            .tcp_nodelay(true)
-            .tcp_keepalive(Duration::from_secs(30))
-            .tcp_keepalive_interval(Duration::from_secs(30));
-    }
     match url.scheme() {
         "http" if loopback(&url) => {}
         "https" => {}

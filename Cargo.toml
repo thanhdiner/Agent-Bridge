@@ -46,6 +46,9 @@ uuid = { version = "1", features = ["v4"] }
 zeroize = { version = "1", features = ["derive"] }
 windows = { version = "0.62", features = [
     "Foundation",
+    "Media_Ocr",
+    "Graphics_Imaging",
+    "Storage_Streams",
     "Graphics_Capture",
     "Graphics_DirectX_Direct3D11",
     "Win32_Graphics_Direct3D11",

@@ -180,6 +180,7 @@ ui_tree
 ui_type_text
 ui_wait
 visual_regression_compare
+wait_for
 window_click
 window_close
 window_drag

@@ -18,6 +18,7 @@ struct Args {
 }
 
 pub(super) fn execute(command: &str, input: Value) -> ToolResult {
+    let strict = input["strictWait"] == true;
     let args: Args = parse(input)?;
     let process_wait = command == "ProcessWaitCommand";
     let condition = match args.condition.as_deref().unwrap_or("exists") {
@@ -96,7 +97,7 @@ pub(super) fn execute(command: &str, input: Value) -> ToolResult {
                 include_invisible: args.include_invisible.unwrap_or(false),
                 include_untitled: true,
                 max_windows: Some(1000),
-            ..Default::default()
+                ..Default::default()
             })?;
             let matched = candidates["windows"]
                 .as_array()
@@ -126,6 +127,16 @@ pub(super) fn execute(command: &str, input: Value) -> ToolResult {
                             .is_none_or(|query| included(&window["title"], query))
                 })
                 .nth(index as usize);
+            if strict
+                && condition == "not-exists"
+                && matched.is_none()
+                && candidates["truncated"] == true
+            {
+                return Err(ToolError::new(
+                    "WINDOW_SCAN_TRUNCATED",
+                    "Cannot confirm absence in a truncated window list",
+                ));
+            }
             (
                 json!({"windowFound":matched.is_some(),"window":matched,"expectedTitle":args.expected_title}),
                 matched.is_some(),

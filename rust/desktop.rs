@@ -1,5 +1,9 @@
 use std::{ffi::c_void, mem::size_of, time::Duration};
 
+#[path = "desktop_output.rs"]
+mod output;
+#[path = "desktop_reads.rs"]
+pub(crate) mod reads;
 #[path = "desktop_sessions.rs"]
 pub(crate) mod sessions;
 
@@ -48,6 +52,42 @@ pub fn enable_physical_coordinates() {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 }
 
+pub fn wait_for(mut args: Value) -> ToolResult {
+    args["strictWait"] = json!(true);
+    if args["timeoutMs"].as_u64().unwrap_or(10000) > 30000 {
+        return Err(ToolError::invalid("wait_for timeout up to 30000 ms"));
+    }
+    if ["name", "automationId", "nameContains", "controlType"]
+        .iter()
+        .any(|k| args[*k].is_string())
+    {
+        if args["processName"].is_string() || args["titleContains"].is_string() {
+            return Err(ToolError::invalid(
+                "Use windowHandle for UIA, processName/titleContains for window waits",
+            ));
+        }
+        if !matches!(
+            args["condition"].as_str().unwrap_or("exists"),
+            "exists" | "not-exists" | "enabled" | "disabled" | "focused"
+        ) {
+            return Err(ToolError::invalid("Unsupported wait_for condition"));
+        }
+        let hwnd = handle(
+            args["windowHandle"]
+                .as_str()
+                .ok_or_else(|| ToolError::invalid("UI waits need windowHandle"))?,
+        )?;
+        if !args["expectedProcessId"].is_number() {
+            args["expectedProcessId"] = json!(pid(hwnd));
+        }
+        let mut data = uia::execute("UiWaitCommand", args)?;
+        data["processId"] = json!(pid(hwnd));
+        Ok(data)
+    } else {
+        args["processId"] = args["expectedProcessId"].clone();
+        wait::execute("WindowWaitCommand", args)
+    }
+}
 pub fn execute(command: &str, args: Value) -> ToolResult {
     scoped(command, args, None)
 }
@@ -834,7 +874,22 @@ fn window_crop(window: RECT, visible: RECT, args: &Screenshot) -> ToolResult<REC
 }
 
 fn screenshot(args: Screenshot) -> ToolResult {
-    let compare = args.compact || args.if_frame_hash.is_some();
+    let compare =
+        args.compact || args.if_frame_hash.is_some() || args.diff || args.previous_tiles.is_some();
+    if args
+        .previous_tiles
+        .as_ref()
+        .is_some_and(|t| t.len() > 832 || !t.is_ascii())
+        || args
+            .ocr
+            .as_deref()
+            .is_some_and(|m| !matches!(m, "only" | "both"))
+        || (args.ocr.as_deref() == Some("only") && (args.diff || args.previous_tiles.is_some()))
+    {
+        return Err(ToolError::invalid(
+            "Use OCR only/both; diff requires image output and previousTiles from that image",
+        ));
+    }
     if args.if_frame_hash.as_ref().is_some_and(|v| {
         v.len() != 64
             || !v
@@ -952,12 +1007,24 @@ fn screenshot(args: Screenshot) -> ToolResult {
             original.map(|(identity, r)| (identity, bounds(r))),
             bounds(area),
             w,
-            h
+            h,
+            args.grayscale,
+            args.ocr,
+            args.diff || args.previous_tiles.is_some()
         ]);
-        let (hash, png) = conditional_png(area, w, h, &context, args.if_frame_hash.as_deref())?;
+        let (hash, png) = conditional_png(area, w, h, &context, &args, &mut result)?;
+        result["unchanged"] = json!(args.if_frame_hash.as_ref() == Some(&hash));
         result["frameHash"] = json!(hash);
-        result["unchanged"] = json!(png.is_none());
         png
+    } else if args.grayscale || args.ocr.is_some() {
+        output::render(
+            capture_rgb(area, w, h, None)?,
+            w,
+            h,
+            &args,
+            &Value::Null,
+            &mut result,
+        )?
     } else {
         Some(capture_png(area, w, h)?)
     };
@@ -1093,7 +1160,8 @@ fn conditional_png(
     w: i32,
     h: i32,
     context: &Value,
-    previous: Option<&str>,
+    args: &Screenshot,
+    result: &mut Value,
 ) -> ToolResult<(String, Option<Vec<u8>>)> {
     let (sw, sh) = (area.right - area.left, area.bottom - area.top);
     if i64::from(sw) * i64::from(sh) > 16_000_000 {
@@ -1103,7 +1171,7 @@ fn conditional_png(
     }
     with_surface(area, sw, sh, None, false, None, |pixels, info| {
         let hash = frame_hash(context, pixels);
-        if previous == Some(hash.as_str()) {
+        if args.if_frame_hash.as_deref() == Some(hash.as_str()) {
             return Ok((hash, None));
         }
         let rgb = if (sw, sh) == (w, h) {
@@ -1113,7 +1181,7 @@ fn conditional_png(
                 Ok(to_rgb(small))
             })?
         };
-        Ok((hash, Some(encode_png(&rgb, w, h)?)))
+        Ok((hash, output::render(rgb, w, h, args, context, result)?))
     })
 }
 
@@ -1218,6 +1286,22 @@ fn with_surface<T>(
                 PW_RENDERFULLCONTENT,
             )
             .as_bool()
+        } else if window.is_none()
+            && width == area.right - area.left
+            && height == area.bottom - area.top
+        {
+            BitBlt(
+                memory.0,
+                0,
+                0,
+                width,
+                height,
+                Some(screen.0),
+                area.left,
+                area.top,
+                SRCCOPY | CAPTUREBLT,
+            )
+            .is_ok()
         } else {
             StretchBlt(
                 memory.0,
@@ -1660,6 +1744,12 @@ struct MoveWindow {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Screenshot {
+    #[serde(default)]
+    grayscale: bool,
+    #[serde(default)]
+    diff: bool,
+    previous_tiles: Option<String>,
+    ocr: Option<String>,
     #[serde(default)]
     compact: bool,
     if_frame_hash: Option<String>,

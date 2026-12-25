@@ -71,6 +71,7 @@ const DESKTOP_ONLY: &[&str] = &[
     "device_list",
     "device_status",
     "window_list",
+    "wait_for",
     "window_focus",
     "screen_screenshot",
     "window_screenshot",
@@ -805,6 +806,7 @@ impl ServerHandler for Bridge {
         _: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        let opts=crate::efficiency::options(&context.meta);
         let claims = claims(&context);
         let owner = claims.and_then(Claims::owner);
         let dev = claims.is_some_and(|claims| claims.allows("dev:execute"));
@@ -852,7 +854,13 @@ impl ServerHandler for Bridge {
                     || (sample && tool.name == "fs_read"))
                     && claims.is_some_and(|claims| claims.allows(scope_for(tool.access)))
             })
+            .filter(|tool|crate::efficiency::select(opts,tool.name))
             .map(|tool| {
+                if crate::efficiency::brief(opts){
+                    return Tool::new(tool.name,tool.description,serde_json::Map::new()).with_annotations(
+                        ToolAnnotations::new().read_only(tool.access.read_only()).destructive(!tool.access.read_only()).open_world(tool.open_world())
+                    );
+                }
                 let mut schema = tool.schema();
                 schema
                     .get_mut("properties")
@@ -946,6 +954,7 @@ impl ServerHandler for Bridge {
         {
             tools.push(crate::execution::definition(true));
         }
+        crate::efficiency::catalog(&mut tools,opts);
         Ok(ListToolsResult::with_all_items(tools))
     }
 
@@ -954,6 +963,25 @@ impl ServerHandler for Bridge {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        let started=std::time::Instant::now();
+        let name=request.name.clone();
+        let max=crate::efficiency::limit(crate::efficiency::options(&context.meta))?;
+        let key=claims(&context).filter(|c|c.owner().is_some()&&!c.capture_session.is_empty()&&SCOPES.iter().any(|s|c.allows(s))).map(|c|crate::efficiency::owner(&c.capture_session));
+        let _active=crate::efficiency::Activity::start(key.unwrap_or_default(),&name);
+        let result=if name=="agent_stats" && key.is_some(){
+            if let Some(c)=claims(&context) && let Some(id)=&c.pin_device && !self.0.restricted_owner(&c.owner().unwrap(),id){
+                return Ok(error("FORBIDDEN","Device grant no longer active").into());
+            }
+            crate::efficiency::report(key.unwrap(),request.arguments.as_ref().and_then(|a|a.get("summary")).is_some_and(|v|v==true))
+        } else {
+            self.dispatch_call(request,context).await?
+        };
+        Ok(crate::efficiency::finish(key.unwrap_or_default(),&name,started,max,result))
+    }
+}
+
+impl Bridge {
+    async fn dispatch_call(&self,request:CallToolRequestParams,context:RequestContext<RoleServer>)->Result<CallToolResponse,ErrorData>{
         #[cfg(feature = "dev-execution")]
         if request.name == crate::execution::NAME {
             return Ok(self
@@ -1564,6 +1592,10 @@ impl Bridge {
                 crate::tools::sha256(json!([owner, id, token.to_string()]).to_string().as_bytes());
             args.insert("inputOwner".into(), json!(digest));
             args.insert("inputExpiry".into(), json!(claims.exp));
+        }
+        if matches!(tool.name,"window_list"|"ui_tree") && args.contains_key("cacheMs"){
+            args.insert("inputOwner".into(),json!(crate::tools::sha256(json!(["meta-read",owner,id,claims.capture_session]).to_string().as_bytes())));
+            args.insert("inputExpiry".into(),json!(claims.exp));
         }
         if restoring {
             let key = crate::tools::sha256(json!(["ui-restore",owner,id,claims.capture_session]).to_string().as_bytes());
@@ -2409,7 +2441,7 @@ mod tests {
             include_str!("../tests/rust-shared-baseline.txt")
                 .lines()
                 .collect();
-        assert_eq!(baseline.len(), 193);
+        assert_eq!(baseline.len(), 194);
         assert_eq!(
             tools.len(),
             87,
@@ -2446,7 +2478,7 @@ mod tests {
             .filter_map(|tool| tool["name"].as_str())
             .collect();
         assert_eq!(actual, baseline);
-        eprintln!("Shared tools/list definitions matched 193 baseline names");
+        eprintln!("Shared tools/list definitions matched 194 baseline names");
 
         for (tool, args) in [
             ("chrome-devtools.list_pages", json!({})),
@@ -2489,6 +2521,25 @@ mod tests {
             assert_ne!(reply?["isError"], true, "{tool}");
             eprintln!("{tool}: OK");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn efficiency_shared_contract() -> Result<()> {
+        let issuer=Issuer::start().await?;
+        let g=TestGateway::start(&issuer).await?;
+        let m=Mcp::open(&g,issuer.token("owner","original")?).await?;
+        let id=g.pair(&m,"efficiency fixture",&"c".repeat(64)).await?;
+        let _socket=g.agent(&id,&"c".repeat(64),json!([])).await?;
+        let brief=m.rpc("tools/list",json!({"_meta":{"agentbridge":{"catalog":"brief"}}})).await?;
+        assert!(listed(&brief,"agent_stats").is_some());
+        assert!(listed(&brief,"ui_tree").unwrap()["inputSchema"].get("properties").is_none());
+        let only=m.rpc("tools/list",json!({"_meta":{"agentbridge":{"only":"ui_tree"}}})).await?;
+        assert_eq!(only["tools"].as_array().unwrap().len(),1);
+        assert_eq!(only["tools"][0]["inputSchema"]["properties"]["compact"]["type"],"boolean");
+        let _=m.call("device_list",json!({})).await?;
+        let stats=m.call("agent_stats",json!({"summary":true})).await?;
+        assert!(stats["structuredContent"]["summary"].as_str().unwrap().contains("device_list"));
         Ok(())
     }
 
@@ -2840,10 +2891,10 @@ mod tests {
         let marker = dir.join(format!("{id}.owner-dev"));
         std::fs::write(dir.join(format!("{id}.desktop-only")), "")?;
         std::fs::write(&marker, "wrong")?;
-        assert_eq!(owner.list().await?["tools"].as_array().unwrap().len(), 29);
+        assert_eq!(owner.list().await?["tools"].as_array().unwrap().len(), 30);
         std::fs::write(&marker, &id)?;
         let catalog = owner.list().await?;
-        assert_eq!(catalog["tools"].as_array().unwrap().len(), 54);
+        assert_eq!(catalog["tools"].as_array().unwrap().len(), 55);
         for name in DESKTOP_ONLY.iter().chain(OWNER_DEV) {
             assert!(listed(&catalog, name).is_some(), "{name}");
         }
@@ -2925,7 +2976,7 @@ mod tests {
         assert!(listed(&mcp.list().await?, "fetch-mcp.fetch").is_some());
         std::fs::write(&marker, "")?;
         let catalog = mcp.list().await?;
-        assert_eq!(DESKTOP_ONLY.len(), 29);
+        assert_eq!(DESKTOP_ONLY.len(), 30);
         for name in [
             "screen_click",
             "screen_right_click",

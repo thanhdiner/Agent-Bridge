@@ -97,6 +97,17 @@ impl Tool {
     }
 
     pub fn schema(&self) -> Map<String, Value> {
+        use std::sync::OnceLock;
+        type Schema = OnceLock<Map<String, Value>>;
+        static SCHEMAS: OnceLock<std::collections::HashMap<&'static str, Schema>> = OnceLock::new();
+        let registry =
+            SCHEMAS.get_or_init(|| TOOLS.iter().map(|t| (t.name, Schema::new())).collect());
+        registry.get(self.name).map_or_else(
+            || self.build_schema(),
+            |s| s.get_or_init(|| self.build_schema()).clone(),
+        )
+    }
+    fn build_schema(&self) -> Map<String, Value> {
         let edits = || {
             json!({"type":"array","minItems":1,"maxItems":50,"items":{
                 "type":"object","required":["oldText","newText"],
@@ -161,10 +172,11 @@ impl Tool {
                 ("fs_search_context", "maxResults") => Some((1, 500, 100)),
                 ("fs_search", "maxResults") => Some((1, 1000, 100)),
                 ("clipboard_read", "maxCharacters") => Some((1, 16384, 2048)),
+                ("wait_for", "timeoutMs") => Some((1, 30000, 10000)),
                 ("process_wait" | "window_wait" | "ui_wait", "timeoutMs") => {
                     Some((1, 300000, 10000))
                 }
-                ("process_wait" | "window_wait" | "ui_wait", "pollIntervalMs") => {
+                ("process_wait" | "window_wait" | "ui_wait" | "wait_for", "pollIntervalMs") => {
                     Some((25, 5000, 200))
                 }
                 _ => None,
@@ -189,6 +201,17 @@ impl Tool {
                             "Keep root + name or relativePath; omit duplicate paths/names. Page with nextOffset.",
                         _ => "Omit empty fields.",
                     });
+                }
+                ("screen_screenshot" | "window_screenshot", "ocr") => {
+                    property["enum"] = json!(["only", "both"]);
+                    property["description"] = json!(
+                        "Use ui_find first. Local OCR only=text, both=text + PNG; crop readable visible pixels."
+                    );
+                }
+                ("screen_screenshot" | "window_screenshot", "diff") => {
+                    property["description"] = json!(
+                        "Return tiles. Send previousTiles next time. Apply patch at output x,y; no patch = full image unless unchanged."
+                    )
                 }
                 ("screen_screenshot" | "window_screenshot", "ifFrameHash") => {
                     property["pattern"] = json!("^[0-9a-f]{64}$");
@@ -228,6 +251,13 @@ impl Tool {
             if !property_type.ends_with('?') {
                 required.push(name);
             }
+        }
+        if matches!(self.name, "window_list" | "ui_tree") {
+            properties.insert("cacheMs".into(),json!({"type":"integer","minimum":0,"maximum":3000,"default":0,"description":"Reuse same-session metadata only. Never use stale coordinates for input."}));
+            properties.insert(
+                "refresh".into(),
+                json!({"type":"boolean","description":"Bypass and replace cached data."}),
+            );
         }
         if desktop::sessions::tracked(self.name) || self.name == "session_end" {
             properties.insert("uiSession".into(), json!({"type":"string","format":"uuid","description":"ID from session_begin. Track this action for restoration. Outside execute only. No default screenshot."}));
@@ -292,7 +322,9 @@ impl Tool {
                 _ => return Err(ToolError::invalid(format!("Unknown argument {key}"))),
             };
             if !valid
-                || (key == "offset" && properties[key]["maximum"]==u32::MAX && !matches!(value.as_u64(),Some(n) if n<=u32::MAX as u64))
+                || (key == "offset"
+                    && properties[key]["maximum"] == u32::MAX
+                    && !matches!(value.as_u64(),Some(n) if n<=u32::MAX as u64))
                 || (key == "leaseMs" && !matches!(value.as_u64(), Some(1..=60000)))
                 || properties[key]
                     .get("enum")
@@ -687,6 +719,13 @@ pub static TOOLS: &[Tool] = &[
         "path:s destination:s overwrite:b? expectedSha256:s?"
     ),
     tool!(
+        "wait_for",
+        "WaitForCommand",
+        DesktopRead,
+        "Wait for a window or UIA element without screenshots. UI needs HWND and name/ID/type. Conditions exists, not-exists, enabled, disabled, focused; window also foreground.",
+        "windowHandle:s? expectedProcessId:i? processName:s? titleContains:s? automationId:s? name:s? nameContains:s? controlType:s? occurrenceIndex:i? condition:s? timeoutMs:i? pollIntervalMs:i?"
+    ),
+    tool!(
         "window_list",
         "WindowListCommand",
         DesktopRead,
@@ -726,14 +765,14 @@ pub static TOOLS: &[Tool] = &[
         "ScreenScreenshotCommand",
         DesktopRead,
         "PNG of desktop, monitorIndex or absolute x,y,width,height. Crop before scaling.",
-        "monitorIndex:i? x:i? y:i? width:i? height:i? maxWidth:i? maxHeight:i? compact:b? ifFrameHash:s?"
+        "monitorIndex:i? x:i? y:i? width:i? height:i? maxWidth:i? maxHeight:i? compact:b? ifFrameHash:s? grayscale:b? ocr:s? diff:b? previousTiles:s?"
     ),
     tool!(
         "window_screenshot",
         "WindowScreenshotCommand",
         DesktopRead,
         "Visible pixels incl. occlusion. Crop x,y,width,height relative to window origin. Max 1920x1080 by default.",
-        "windowHandle:s maxWidth:i? maxHeight:i? x:i? y:i? width:i? height:i? expectedProcessId:i? compact:b? ifFrameHash:s?"
+        "windowHandle:s maxWidth:i? maxHeight:i? x:i? y:i? width:i? height:i? expectedProcessId:i? compact:b? ifFrameHash:s? grayscale:b? ocr:s? diff:b? previousTiles:s?"
     ),
     tool!(
         "screen_click",
@@ -1034,6 +1073,7 @@ pub static TOOLS: &[Tool] = &[
 pub struct Agent {
     #[cfg(all(test, feature = "dev-execution"))]
     pub(crate) checkbox_lab: bool,
+    reads: desktop::reads::Cache,
     pub(crate) capture: desktop::feedback::Cache,
     pub desktop: bool,
     pub input: desktop::holds::Session,
@@ -1055,6 +1095,7 @@ impl Agent {
             desktop,
             #[cfg(all(test, feature = "dev-execution"))]
             checkbox_lab: false,
+            reads: Default::default(),
             capture: Default::default(),
             input: Default::default(),
             sessions: Default::default(),
@@ -1210,6 +1251,7 @@ impl Agent {
         if matches!(
             tool.command,
             "UiWaitCommand"
+                | "WaitForCommand"
                 | "ProcessWaitCommand"
                 | "WindowWaitCommand"
                 | "AppOpenCommand"
@@ -1222,6 +1264,7 @@ impl Agent {
                 let _permit = permit;
                 match tool.command {
                     "UiWaitCommand" => uia::execute(tool.command, args),
+                    "WaitForCommand" => desktop::wait_for(args),
                     "AppOpenCommand" | "AppLaunchCommand" => {
                         agent.apps.execute(&agent.workspaces, tool.command, args)
                     }
@@ -1266,6 +1309,12 @@ impl Agent {
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _guard = guard;
+            if tool.access == Access::DesktopWrite {
+                agent.reads.clear();
+            }
+            if matches!(tool.name, "ui_tree" | "window_list") && args.get("cacheMs").is_some() {
+                return agent.reads.read(tool.command, args, &owner);
+            }
             let mut args = args;
             if matches!(tool.name, "session_begin" | "session_end") {
                 return agent.sessions.control(tool.name, &args, &owner);

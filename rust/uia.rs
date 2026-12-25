@@ -589,6 +589,14 @@ fn select(
     root: &IUIAutomationElement,
     selector: &Selector,
 ) -> ToolResult<(IUIAutomationElement, Value)> {
+    select_checked(automation, root, selector, false)
+}
+fn select_checked(
+    automation: &IUIAutomation,
+    root: &IUIAutomationElement,
+    selector: &Selector,
+    require_absence_proof: bool,
+) -> ToolResult<(IUIAutomationElement, Value)> {
     if !selector.has_filter() {
         return Err(ToolError::invalid("Provide a control selector"));
     }
@@ -606,6 +614,12 @@ fn select(
         }
         true
     });
+    if require_absence_proof && hit.is_none() && tree.truncated {
+        return Err(ToolError::new(
+            "UI_SCAN_TRUNCATED",
+            "Cannot confirm absence in a truncated UI tree",
+        ));
+    }
     hit.ok_or_else(|| {
         ToolError::new(
             "UI_ELEMENT_NOT_FOUND",

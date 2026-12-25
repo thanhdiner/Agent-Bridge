@@ -35,11 +35,22 @@ impl ServerHandler for Bridge {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        let opts = crate::efficiency::options(&context.meta);
         let mut tools: Vec<_> = TOOLS
             .iter()
             .filter(|tool| self.agent.desktop || !tool.access.desktop())
+            .filter(|tool| crate::efficiency::select(opts, tool.name))
             .map(|tool| {
-                Tool::new(tool.name, tool.description, tool.schema()).with_annotations(
+                Tool::new(
+                    tool.name,
+                    tool.description,
+                    if crate::efficiency::brief(opts) {
+                        serde_json::Map::new()
+                    } else {
+                        tool.schema()
+                    },
+                )
+                .with_annotations(
                     ToolAnnotations::new()
                         .read_only(tool.access.read_only())
                         .destructive(!tool.access.read_only())
@@ -47,11 +58,16 @@ impl ServerHandler for Bridge {
                 )
             })
             .collect();
-        let catalogs = tokio::select! {
-            _ = context.ct.cancelled() => {
-                return Err(ErrorData::internal_error("MCP client cancelled tool discovery", None));
+        let skip_external = opts["only"].as_str().is_some_and(|n| !n.contains('.'));
+        let catalogs = if skip_external {
+            Vec::new()
+        } else {
+            tokio::select! {
+                _ = context.ct.cancelled() => {
+                    return Err(ErrorData::internal_error("MCP client cancelled tool discovery", None));
+                }
+                catalogs = self.external.catalogs() => catalogs,
             }
-            catalogs = self.external.catalogs() => catalogs,
         };
         for catalog in catalogs {
             if let Some(error) = catalog.error {
@@ -61,10 +77,47 @@ impl ServerHandler for Bridge {
         }
         #[cfg(feature = "dev-execution")]
         tools.push(crate::execution::definition(false));
+        crate::efficiency::catalog(&mut tools, opts);
         Ok(ListToolsResult::with_all_items(tools))
     }
 
     async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let started = std::time::Instant::now();
+        let name = request.name.clone();
+        let max = crate::efficiency::limit(crate::efficiency::options(&context.meta))?;
+        let key = Some(crate::efficiency::owner(&format!(
+            "stdio:{:p}",
+            Arc::as_ptr(&self.agent)
+        )));
+        let _active=crate::efficiency::Activity::start(key.unwrap_or_default(),&name);
+        let result = if name == "agent_stats" && key.is_some() {
+            crate::efficiency::report(
+                key.unwrap(),
+                request
+                    .arguments
+                    .as_ref()
+                    .and_then(|a| a.get("summary"))
+                    .is_some_and(|v| v == true),
+            )
+        } else {
+            self.dispatch_call(request, context).await?
+        };
+        Ok(crate::efficiency::finish(
+            key.unwrap_or_default(),
+            &name,
+            started,
+            max,
+            result,
+        ))
+    }
+}
+
+impl Bridge {
+    async fn dispatch_call(
         &self,
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,

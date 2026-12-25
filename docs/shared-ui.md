@@ -1,6 +1,6 @@
 # Shared CF trên Windows
 
-ChatGPT dùng OAuth trên `/mcp`. Antigravity, Codex CLI, Gemini và Muse dùng `/pin/mcp` với callback và phiên riêng. Khi đổi bản server, làm mới danh sách tool ở từng client. Không sao chép token giữa các client. Quyền desktop có 29 tool, owner-dev có 54. Khi bật thêm `execute` và đủ quyền, danh mục MCP có 55 tool. Xem [phiên kiểm tra UI](ui-sessions.md) để tự đóng menu sau khi kiểm tra. Endpoint pairing chỉ đếm các tool native.
+ChatGPT dùng OAuth trên `/mcp`. Antigravity, Codex CLI, Gemini và Muse dùng `/pin/mcp` với callback và phiên riêng. Khi đổi bản server, làm mới danh sách tool ở từng client. Không sao chép token giữa các client. Quyền desktop có 30 tool, owner-dev có 55. Khi bật thêm `execute` và đủ quyền, danh mục MCP có 56 tool. [Discovery gọn, cache, OCR, wait_for và agent_stats](efficiency.md) mô tả cách yêu cầu thêm agent_stats ở lớp MCP. Xem [phiên kiểm tra UI](ui-sessions.md) để tự đóng menu sau khi kiểm tra. Endpoint pairing chỉ đếm các tool native.
 
 ## Dùng UI Automation
 
