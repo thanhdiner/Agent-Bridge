@@ -323,6 +323,14 @@ pub fn validate_url(text: &str) -> Result<Url> {
             && url.fragment().is_none(),
         "Gateway base URL cannot contain credentials, a query, or a fragment"
     );
+    if std::env::var("AGENTBRIDGE_HTTP_LIMITS").as_deref() == Ok("1") {
+        http = http
+            .pool_idle_timeout(Duration::from_secs(300))
+            .pool_max_idle_per_host(8)
+            .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(30))
+            .tcp_keepalive_interval(Duration::from_secs(30));
+    }
     match url.scheme() {
         "http" if loopback(&url) => {}
         "https" => {}

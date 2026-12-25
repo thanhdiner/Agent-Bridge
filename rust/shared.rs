@@ -277,7 +277,12 @@ pub async fn run() -> Result<()> {
         "AgentBridge Rust Shared Gateway listening on http://{}",
         listener.local_addr()?
     );
-    axum::serve(listener, app).await?;
+    let app = app.layer(middleware::from_fn(crate::http_limits::gzip));
+    if env::var("AGENTBRIDGE_HTTP_LIMITS").as_deref()==Ok("1"){
+        axum::serve(crate::http_limits::Limited::new(listener),app).await?;
+    } else {
+        axum::serve(listener, app).await?;
+    }
     Ok(())
 }
 
