@@ -6,6 +6,55 @@ const REDIRECT: &str = if cfg!(debug_assertions) {
 } else {
     AGY_CALLBACK
 };
+#[tokio::test]
+async fn diner_gemini_exact_only() -> Result<()> {
+    let lab = Lab::new().await?;
+    let uri = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-d880d02919aca58996134e03";
+    assert_eq!(client_label(uri), "Gemini");
+    let endpoint = format!("{}/pin/register", lab.base);
+    let mut bundle = crate::setup::local_pin::callbacks(uri)?;
+    bundle.reverse();
+    let response = lab.client.post(&endpoint)
+        .json(&json!({"redirect_uris":bundle,"token_endpoint_auth_method":"client_secret_post"}))
+        .send().await?;
+    assert_eq!(response.status(), 201);
+    let registration = response.json::<Value>().await?;
+    assert_eq!(registration["redirect_uris"], json!([uri]));
+    {
+        let runtime = lab.service.state.lock().unwrap();
+        let client = &runtime.vault.clients[registration["client_id"].as_str().unwrap()];
+        assert_eq!(client.redirects, [uri]);
+        assert!(!client.approved);
+    }
+    bundle[0] = "https://example.org/other".into();
+    let response = lab.client.post(&endpoint)
+        .json(&json!({"redirect_uris":bundle,"token_endpoint_auth_method":"client_secret_post"}))
+        .send().await?;
+    assert_eq!(response.status(), 400);
+    for bad in [
+        format!("{uri}/"),
+        format!("{uri}?x=1"),
+        format!("{uri}#fragment"),
+        uri.replace("/r/", "/a/"),
+        uri.replace("redirect.", "redirect-test."),
+        uri.replace("redirect.", "redirect-sandbox."),
+        uri.replace("https:", "http:"),
+        uri.replace("e03", "e04"),
+    ] {
+        assert!(!callback(&bad));
+        let response = lab.client.post(&endpoint)
+            .json(&json!({"redirect_uris":[uri,bad],"token_endpoint_auth_method":"client_secret_post"}))
+            .send().await?;
+        assert_eq!(response.status(), 400);
+        assert_eq!(response.json::<Value>().await?["error"], "invalid_redirect_uri");
+    }
+    let response = lab.client.post(&endpoint)
+        .json(&json!({"redirect_uris":[uri],"token_endpoint_auth_method":"client_secret_post"}))
+        .send().await?;
+    assert_eq!(response.status(), 201);
+    assert_eq!(response.json::<Value>().await?["redirect_uris"], json!([uri]));
+    Ok(())
+}
 #[test]
 fn callback_scope_matches_build() {
     assert!(callback(AGY_CALLBACK));
@@ -34,12 +83,18 @@ fn callback_scope_matches_build() {
         "http://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-0e2e16a0a43af2e1318b2dee"
     ));
     assert!(!callback("https://agent.meta.ai/api/hatch/oauth/callback/"));
-    assert!(!callback("https://agent.meta.ai/api/hatch/oauth/callback?x=1"));
+    assert!(!callback(
+        "https://agent.meta.ai/api/hatch/oauth/callback?x=1"
+    ));
     assert!(!callback("http://agent.meta.ai/api/hatch/oauth/callback"));
     assert!(!callback("https://agent.meta.ai/api/hatch/oauth/*"));
 }
+mod native_cli {
+    include!("pin_cli_tests.rs");
+}
 struct Lab {
-    _issuer: Issuer,
+    _issuer: Option<Issuer>,
+    redirect: &'static str,
     _dir: tempfile::TempDir,
     server: tokio::task::JoinHandle<()>,
     service: Arc<Service>,
@@ -59,6 +114,9 @@ impl Lab {
         Self::configured(false).await
     }
     async fn configured(images_enabled: bool) -> Result<Self> {
+        Self::build(images_enabled, false).await
+    }
+    async fn build(images_enabled: bool, cli: bool) -> Result<Self> {
         let issuer = Issuer::start().await?;
         let dir = tempfile::tempdir()?;
         let mut store = Store::open(&dir.path().join("devices.json"))?;
@@ -74,12 +132,19 @@ impl Lab {
             assert!(store.confirm(&d, &code, &confirm, &cred)?);
             id = d;
         }
-        let public = https_origin("https://agentbridge.test/")?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let public = if cli {
+            url::Url::parse(&base)?
+        } else {
+            https_origin("https://agentbridge.test/")?
+        };
         let resource = public.join("mcp")?.to_string();
         let gateway = Arc::new(Gateway {
-            images: images_enabled.then(|| images::Cache::dedicated("https://images.test").unwrap()),
+            images: images_enabled
+                .then(|| images::Cache::dedicated("https://images.test").unwrap()),
             issuer: issuer.url().into(),
-            auth: issuer.auth().await?,
+            auth: Some(issuer.auth().await?),
             challenge: oauth_challenge(&public, &resource, false)?,
             resource,
             store: Mutex::new(store),
@@ -91,8 +156,6 @@ impl Lab {
         fs::write(dir.path().join(format!("{id}.desktop-only")), "")?;
         let service = Service::open(gateway.clone(), &public, &id)?;
         let router = app(gateway, &public).merge(service.routes(&public));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let base = format!("http://{}", listener.local_addr()?);
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let client = Http::builder()
             .no_proxy()
@@ -118,7 +181,8 @@ impl Lab {
             .json()
             .await?;
         Ok(Self {
-            _issuer: issuer,
+            _issuer: Some(issuer),
+            redirect: REDIRECT,
             _dir: dir,
             server,
             service,
@@ -145,7 +209,7 @@ impl Lab {
             .extend_pairs([
                 ("client_id", self.id.as_str()),
                 ("response_type", "code"),
-                ("redirect_uri", REDIRECT),
+                ("redirect_uri", self.redirect),
                 ("code_challenge_method", "S256"),
                 ("code_challenge", &digest(&self.verifier)),
                 ("state", "state-test"),
@@ -162,7 +226,15 @@ impl Lab {
         let page = reply.text().await?;
         let r = self.service.state.lock().unwrap();
         let p = r.pending.as_ref().unwrap();
-        assert_eq!(page.contains("PowerShell"), p.scope.contains("files:write"));
+        let dev = p.scope.contains("files:write");
+        let batch = dev && cfg!(feature = "dev-execution")
+            && self.service.path.with_file_name("execution.dev").is_file();
+        let expected = if batch { 53 } else if dev { 52 } else { 27 };
+        assert!(page.contains(&format!("{expected} công cụ")));
+        assert_eq!(page.contains("PowerShell"), dev);
+        assert_eq!(page.contains("execute"), batch);
+        assert_eq!(page.contains("Duyệt lô nhạy cảm"), batch);
+        assert!(page.contains(&preset_notice(dev, &self.service.path)));
         assert!(page.contains(&p.nonce) && !page.contains(p.pin.as_str()));
         assert_eq!(p.pin.len(), 8);
         assert!(p.end.duration_since(Instant::now()) <= Duration::from_secs(120));
@@ -184,7 +256,7 @@ impl Lab {
                 &[
                     ("grant_type", "authorization_code"),
                     ("client_id", &self.id),
-                    ("redirect_uri", REDIRECT),
+                    ("redirect_uri", self.redirect),
                     ("code", &args["code"]),
                     ("code_verifier", v),
                     ("resource", &self.service.resource),
@@ -227,6 +299,63 @@ impl Lab {
 }
 
 #[tokio::test]
+async fn pin_notice_matches_catalog_with_and_without_marker() -> Result<()> {
+    let lab = Lab::new().await?;
+    let s = &lab.service;
+    let batch = s.path.with_file_name("execution.dev");
+    let dev = s.path.with_file_name(format!("{}.owner-dev", s.device));
+    for (development, enabled) in [(false, true), (true, false), (true, true)] {
+        if development {
+            fs::write(&dev, &s.device)?;
+        }
+        if enabled {
+            fs::write(&batch, "")?;
+        } else {
+            fs::remove_file(&batch)?;
+        }
+        let token = lab.login().await?;
+        let list: Value = lab.list(token["access_token"].as_str().unwrap())
+            .send().await?.error_for_status()?.json().await?;
+        let tools = list["result"]["tools"].as_array().unwrap();
+        let notice = preset_notice(development, &s.path);
+        assert!(notice.starts_with(&format!("{} công cụ", tools.len())));
+        assert_eq!(tools.iter().any(|t| t["name"] == "execute"), notice.contains("execute"));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "dev-execution")]
+#[tokio::test]
+async fn stale_consent_cannot_cross_marker_changes() -> Result<()> {
+    let lab = Lab::new().await?;
+    let s = &lab.service;
+    fs::write(s.path.with_file_name(format!("{}.owner-dev", s.device)), &s.device)?;
+    let marker = s.path.with_file_name("execution.dev");
+    let (nonce, pin) = lab.request_pin().await?;
+    fs::write(&marker, "")?;
+    let approve = lab.post("approve", &[("nonce", &nonce), ("pin", &pin)]).send().await?;
+    assert_eq!(approve.status(), 400);
+    assert!(s.state.lock().unwrap().pending.is_none());
+    let (nonce, pin) = lab.request_pin().await?;
+    let approved = lab.post("approve", &[("nonce", &nonce), ("pin", &pin)]).send().await?;
+    assert_eq!(approved.status(), 303);
+    let location = url::Url::parse(approved.headers()[header::LOCATION].to_str()?)?;
+    let fields = fields(location.query().unwrap()).unwrap();
+    fs::remove_file(&marker)?;
+    let res = lab.post("token", &[
+        ("grant_type", "authorization_code"),
+        ("client_id", &lab.id),
+        ("redirect_uri", lab.redirect),
+        ("code", &fields["code"]),
+        ("code_verifier", &lab.verifier),
+        ("resource", &s.resource),
+    ]).send().await?;
+    assert_eq!(res.status(), 400);
+    assert!(s.state.lock().unwrap().vault.sessions.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn owner_dev_pin_requires_new_consent() -> Result<()> {
     let lab = Lab::new().await?;
     let old = lab.login().await?;
@@ -258,7 +387,7 @@ async fn owner_dev_pin_requires_new_consent() -> Result<()> {
         .await?;
     let old_access = rotated["access_token"].as_str().unwrap();
     let list: Value = lab.list(old_access).send().await?.json().await?;
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 21);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 27);
     let denied: Value = lab
         .rpc(
             "/pin/mcp",
@@ -283,7 +412,20 @@ async fn owner_dev_pin_requires_new_consent() -> Result<()> {
     let a = fresh["access_token"].as_str().unwrap();
     let list: Value = lab.list(a).send().await?.json().await?;
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 44);
+    assert_eq!(tools.len(), 52);
+    #[cfg(feature = "dev-execution")]
+    {
+        fs::write(s.path.with_file_name("execution.dev"), "")?;
+        let expanded: Value = lab.list(a).send().await?.json().await?;
+        let catalog = expanded["result"]["tools"].as_array().unwrap();
+        assert_eq!(catalog.len(), 53);
+        assert_eq!(&catalog[..52], tools.as_slice());
+        assert_eq!(catalog[52]["name"], "execute");
+        assert_eq!(catalog[52]["inputSchema"]["required"], json!(["steps"]));
+        assert_eq!(catalog[52]["annotations"]["destructiveHint"], true);
+        let old: Value = lab.list(old_access).send().await?.json().await?;
+        assert_eq!(old["result"]["tools"].as_array().unwrap().len(), 27);
+    }
     for name in OWNER_DEV {
         assert!(tools.iter().any(|t| t["name"] == *name));
     }
@@ -301,7 +443,7 @@ async fn owner_dev_pin_requires_new_consent() -> Result<()> {
     assert_eq!(denied["result"]["structuredContent"]["code"], "FORBIDDEN");
     fs::remove_file(marker)?;
     let list: Value = lab.list(a).send().await?.json().await?;
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 21);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 27);
     Ok(())
 }
 
@@ -330,7 +472,10 @@ async fn refresh_restart_replay_and_catalog() -> Result<()> {
         .await?
         .json()
         .await?;
-    assert_eq!(old["authorization_servers"][0], lab._issuer.url());
+    assert_eq!(
+        old["authorization_servers"][0],
+        lab._issuer.as_ref().unwrap().url()
+    );
     let token = lab.login().await?;
     let a = token["access_token"].as_str().unwrap();
     let rt = token["refresh_token"].as_str().unwrap();
@@ -362,13 +507,13 @@ async fn refresh_restart_replay_and_catalog() -> Result<()> {
     );
     let list: Value = lab.list(a).send().await?.error_for_status()?.json().await?;
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 21);
+    assert_eq!(tools.len(), 27);
     assert_eq!(
         tools
             .iter()
-            .filter(|t| t["inputSchema"]["properties"]["autoScreenshot"]["default"] == "off")
+            .filter(|t| t["inputSchema"]["properties"]["autoScreenshot"]["enum"].is_array())
             .count(),
-        10
+        11
     );
     let call = |name: &str, args: Value| {
         lab.rpc(
@@ -682,7 +827,11 @@ async fn dcr_accepts_exact_gemini_callback_and_oauth_flow() -> Result<()> {
     assert_eq!(approve().send().await?.status(), 400);
     let location = url::Url::parse(redir.headers()[header::LOCATION].to_str()?)?;
     assert_eq!(
-        format!("{}{}", location.origin().ascii_serialization(), location.path()),
+        format!(
+            "{}{}",
+            location.origin().ascii_serialization(),
+            location.path()
+        ),
         GEMINI_CALLBACK
     );
     let args = fields(location.query().unwrap()).unwrap();
@@ -702,15 +851,24 @@ async fn dcr_accepts_exact_gemini_callback_and_oauth_flow() -> Result<()> {
         )
         .basic_auth(client_id, Some(secret))
     };
-    assert_eq!(exchange("wrong-secret", &verifier).send().await?.status(), 401);
-    assert_eq!(exchange(client_secret, &random()).send().await?.status(), 400);
+    assert_eq!(
+        exchange("wrong-secret", &verifier).send().await?.status(),
+        401
+    );
+    assert_eq!(
+        exchange(client_secret, &random()).send().await?.status(),
+        400
+    );
     let token: Value = exchange(client_secret, &verifier)
         .send()
         .await?
         .error_for_status()?
         .json()
         .await?;
-    assert_eq!(exchange(client_secret, &verifier).send().await?.status(), 400);
+    assert_eq!(
+        exchange(client_secret, &verifier).send().await?.status(),
+        400
+    );
     let access = token["access_token"].as_str().unwrap();
     assert_eq!(lab.list(access).send().await?.status(), 200);
     assert_eq!(
@@ -720,13 +878,174 @@ async fn dcr_accepts_exact_gemini_callback_and_oauth_flow() -> Result<()> {
             .status(),
         401
     );
-    let path = crate::shared::tests::gemini::pin_capture(&lab.base, &lab.service.device, access).await?;
-    let get = || lab.client.get(format!("{}{path}", lab.base)).header("host", "images.test").send();
-    assert_eq!(lab.client.get(format!("{}{path}", lab.base)).send().await.map_err(|e| e.without_url())?.status(), 404);
+    let path =
+        crate::shared::tests::gemini::pin_capture(&lab.base, &lab.service.device, access).await?;
+    let get = || {
+        lab.client
+            .get(format!("{}{path}", lab.base))
+            .header("host", "images.test")
+            .send()
+    };
+    assert_eq!(
+        lab.client
+            .get(format!("{}{path}", lab.base))
+            .send()
+            .await
+            .map_err(|e| e.without_url())?
+            .status(),
+        404
+    );
     assert_eq!(get().await.map_err(|e| e.without_url())?.status(), 200);
     lab.post("revoke", &[("token", access)])
         .basic_auth(client_id, Some(client_secret))
-        .send().await?.error_for_status()?;
+        .send()
+        .await?
+        .error_for_status()?;
     assert_eq!(get().await.map_err(|e| e.without_url())?.status(), 404);
+    Ok(())
+}
+
+#[tokio::test]
+async fn standalone_pin_clients_without_oidc() -> Result<()> {
+    use crate::setup::local_pin;
+    let google = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-1234567890abcdef12345678";
+    let gpt = "https://chatgpt.com/connector/oauth/test_app";
+    for (redirect, dev) in [
+        (AGY_CALLBACK, false),
+        (
+            "https://chatgpt.com/connector_platform_oauth_redirect",
+            true,
+        ),
+        (google, true),
+        (gpt, true),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let host = local_pin::fixture(dir.path(), dev)?;
+        let public = host.origin()?;
+        let folder = dir.path().join("setup/pin-only");
+        let resource = public.join("mcp")?.to_string();
+        let gateway = Arc::new(Gateway {
+            images: None,
+            issuer: public.origin().ascii_serialization(),
+            auth: None,
+            challenge: oauth_challenge(&public, &resource, false)?,
+            resource,
+            store: Mutex::new(Store::open(&folder.join("devices.json"))?),
+            agents: Agents::default(),
+            setup_read_only: false,
+            setup_access: folder.join(crate::setup::FULL_ACCESS_FILE),
+        });
+        let service = Service::open(gateway.clone(), &public, host.pin_device.as_ref().unwrap())?;
+        let router = app(gateway, &public).merge(service.routes(&public));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = Http::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(8))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let lab = Lab {
+            _issuer: None,
+            _dir: dir,
+            server,
+            service,
+            client,
+            base,
+            id: String::new(),
+            verifier: random(),
+            public,
+            redirect,
+        };
+        for path in ["mcp", "api/pairing/start", "api/pairing/confirm"] {
+            assert_eq!(
+                lab.client
+                    .post(format!("{}/{path}", lab.base))
+                    .send()
+                    .await?
+                    .status(),
+                404
+            );
+        }
+        let metadata: Value = lab
+            .client
+            .get(format!(
+                "{}/.well-known/oauth-authorization-server",
+                lab.base
+            ))
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert_eq!(
+            metadata["code_challenge_methods_supported"],
+            json!(["S256"])
+        );
+        let register = |uris: Vec<String>| {
+            lab.client
+                .post(format!("{}/pin/register", lab.base))
+                .json(&json!({"redirect_uris":uris,"token_endpoint_auth_method":"none"}))
+        };
+        let mut redirects = vec![redirect.to_owned()];
+        if redirect == google || redirect == gpt {
+            assert_eq!(register(redirects.clone()).send().await?.status(), 400);
+            local_pin::approve_callback(&folder.join("redirects.json"), redirect)?;
+            redirects = local_pin::callbacks(redirect)?;
+            if redirect == google {
+                assert_eq!(redirects.len(), 6);
+            }
+            assert_eq!(
+                register(vec![format!("{redirect}x")])
+                    .send()
+                    .await?
+                    .status(),
+                400
+            );
+            assert_eq!(
+                register(vec![GEMINI_CALLBACK.into()])
+                    .send()
+                    .await?
+                    .status(),
+                400
+            );
+        }
+        let reg: Value = register(redirects)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let mut lab = lab;
+        lab.id = reg["client_id"].as_str().unwrap().into();
+        let tokens = lab.login().await?;
+        let a = tokens["access_token"].as_str().unwrap();
+        let list: Value = lab.list(a).send().await?.json().await?;
+        assert_eq!(
+            list["result"]["tools"].as_array().unwrap().len(),
+            if dev { 52 } else { 27 }
+        );
+        let restarted = Service::open(
+            lab.service.gateway.clone(),
+            &lab.public,
+            &lab.service.device,
+        )?;
+        assert_eq!(restarted.state.lock().unwrap().vault.sessions.len(), 1);
+        let rotated: Value = lab
+            .refresh(tokens["refresh_token"].as_str().unwrap())
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_ne!(rotated["refresh_token"], tokens["refresh_token"]);
+        lab.service.revoke_all()?;
+        assert_eq!(
+            lab.list(rotated["access_token"].as_str().unwrap())
+                .send()
+                .await?
+                .status(),
+            401
+        );
+    }
     Ok(())
 }

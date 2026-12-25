@@ -13,13 +13,21 @@ released. Operations already in progress are unaffected.
 
 The pairing catalog and the owner's MCP catalog for the selected device
 include only device list/status, window list/focus, screenshots, physical
-mouse actions, keyboard input and hold management. Existing authorization
+mouse actions, keyboard input, UI Automation, resizing and hold management. Existing authorization
 checks may further reduce that list. Calls to disabled tools are rejected
 even from a cached catalog. Delegated accounts keep their existing access.
 External providers may continue running locally.
 
-The [optional post-action screenshot](dev-capture.md) is a parameter on ten
-existing tools. The preset still exposes 21 tools. Omitting the parameter uses
+See [UI Automation and clipboard](shared-ui.md) for the guarded selectors and owner-dev restrictions.
+
+Use `mouse_move` to hover without clicking. Pass physical screen pixels `x`, `y`,
+`expectedForegroundWindowHandle` and `expectedProcessId`. The pointer must hit
+the target window and no mouse button may be held. Optional guards include
+`monitorIndex` and `expectedWindowTitle`. For delayed submenus, capture again
+after the menu opens before choosing an item.
+
+The [optional post-action screenshot](dev-capture.md) is a parameter on eleven
+tools. The preset exposes 27 tools. Omitting the parameter uses
 the Windows capture preference for authorized sessions (Auto by default).
 Choose Manual or specify `"autoScreenshot":"off"` for the original behavior.
 

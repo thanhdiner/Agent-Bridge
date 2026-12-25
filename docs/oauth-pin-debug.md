@@ -24,7 +24,7 @@ Nút **Deny request** hủy yêu cầu chờ. Đóng cửa sổ chỉ thu nhỏ 
 
 Server lưu giá trị băm của token và client secret trong `<deviceId>.pin.dpapi` cạnh kho pairing. Dữ liệu được bảo vệ bằng Windows DPAPI theo tài khoản Windows và ghi thay thế nguyên tử. PIN và mã ủy quyền chỉ nằm trong bộ nhớ. Không sao chép hoặc phục hồi kho token cũ để tránh khôi phục phiên đã thu hồi. ChatGPT quản lý bản token phía client. Cần tắt ghi nội dung yêu cầu, phản hồi và header xác thực trên proxy thử nghiệm.
 
-PIN không cho phép pairing mới, thay đổi quyền, truy cập file hay chuyển thiết bị. Danh mục 21 tool có [autoScreenshot](dev-capture.md) trên 10 thao tác. Quyền được kiểm tra mỗi lần gọi. Thu hồi ngăn yêu cầu mới, không hoàn tác thao tác đã thực thi.
+PIN không cho phép pairing mới, thay đổi quyền, truy cập file hay chuyển thiết bị. Danh mục 27 tool có [autoScreenshot](dev-capture.md) trên 11 thao tác. Quyền được kiểm tra mỗi lần gọi. Thu hồi ngăn yêu cầu mới, không hoàn tác thao tác đã thực thi.
 
 ## Xác minh ChatGPT tự refresh
 

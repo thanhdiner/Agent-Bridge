@@ -243,7 +243,7 @@ pub(crate) fn ipc_call(cmd: &str) -> Result<Value> {
     use std::io::{BufRead, BufReader, Write};
     use std::os::windows::io::AsRawHandle;
     let server = crate::control_center::PIN_SERVER_PID.load(std::sync::atomic::Ordering::Acquire);
-    let release = !cfg!(debug_assertions);
+    let release = !cfg!(debug_assertions) || crate::control_center::rust_data().join("setup/pin-only").exists();
     ensure!(!release || server != 0, "Dịch vụ OAuth PIN chưa chạy");
     let mut file = fs::OpenOptions::new()
         .read(true)
@@ -273,7 +273,7 @@ pub(super) fn start(service: Arc<Service>) -> Result<()> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
     use windows::Win32::System::Pipes::*;
-    let release = !cfg!(debug_assertions);
+    let release = !cfg!(debug_assertions) || service.gateway.auth.is_none();
     let gui = if release {
         let pid: u32 = std::env::var("AGENTBRIDGE_PIN_GUI_PID")?.parse()?;
         ensure!(pid != 0, "Missing PIN supervisor");

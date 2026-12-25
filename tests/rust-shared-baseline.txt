@@ -36,7 +36,9 @@ chrome_target_evaluate
 chrome_target_snapshot
 chrome_targets_list
 clipboard_get
+clipboard_read
 clipboard_set
+clipboard_write
 context7.query-docs
 context7.resolve-library-id
 dev_session_run
@@ -113,6 +115,7 @@ memory.open_nodes
 memory.read_graph
 memory.search_nodes
 mouse_down
+mouse_move
 mouse_up
 playwright.browser_click
 playwright.browser_close
@@ -181,6 +184,7 @@ window_drag
 window_focus
 window_list
 window_move
+window_resize
 window_screenshot
 window_wait
 workspace_list

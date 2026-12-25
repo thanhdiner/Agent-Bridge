@@ -72,6 +72,11 @@ const PACK_REPAIR: u16 = 152;
 const AUTH0_RENEWAL: u16 = 153;
 const AUTH0_RENEWAL_HELP: u16 = 154;
 const AUTH0_CLIENT_DASHBOARD: u16 = 155;
+const PIN_MODE: u16 = 156;
+const PIN_DESKTOP: u16 = 157;
+const PIN_DEV: u16 = 158;
+const PIN_COPY: u16 = 159;
+const PIN_REDIRECT: u16 = 160;
 
 thread_local! { static VIEW: RefCell<Option<View>> = const { RefCell::new(None) }; }
 
@@ -273,7 +278,10 @@ struct View {
     pairing_code: HWND,
     confirm_code: HWND,
     feedback: HWND,
-    pages: [Vec<HWND>; 5],
+    pages: [Vec<HWND>; 6],
+    pin_host: bool,
+    pin_callback: HWND,
+    pin_url: HWND,
     page: usize,
     progress: HWND,
     ngrok_api_token: HWND,
@@ -319,9 +327,10 @@ impl View {
             draft.issuer.clone_from(&saved.issuer);
             draft.ngrok.clone_from(&saved.ngrok);
         }
-        let client = load_client_setup(host.as_ref())?;
+        let pin_host = host.as_ref().is_some_and(|h| h.pin_device.is_some());
+        let client = load_client_setup(host.as_ref().filter(|_| !pin_host))?;
         let section = Cell::new(None::<usize>);
-        let pages = RefCell::new(std::array::from_fn::<_, 5, _>(|_| Vec::new()));
+        let pages = RefCell::new(std::array::from_fn::<_, 6, _>(|_| Vec::new()));
         let make = |class, text: &str, style, id, x, y, width, height| -> Result<HWND> {
             let child = control(window, module, class, text, style, id)?;
             unsafe {
@@ -435,12 +444,10 @@ impl View {
 
         section.set(Some(1));
         label(
-            "1. Đăng ký Auth0 Free. Nếu chưa có tenant, chọn Create tenant, đặt tên và chọn vùng. Sao chép Domain của tenant từ Dashboard.",
-            18,
-            50,
-            742,
-            32,
+            "Dùng Auth0 bên dưới hoặc chọn OAuth/PIN độc lập bên phải.",
+            18, 54, 510, 30,
         )?;
+        button("OAuth/PIN (không Auth0)", PIN_MODE, 535, 49, 224)?;
         button("Đăng ký Auth0", AUTH0_SIGNUP, 18, 86, 143)?;
         button("Auth0 Dashboard", AUTH0, 169, 86, 150)?;
         button("Sao chép URL /mcp", COPY, 327, 86, 161)?;
@@ -601,6 +608,17 @@ impl View {
             48,
         )?;
 
+        section.set(Some(5));
+        label("1. Chủ máy chọn quyền và xác nhận ghép Windows này. Mỗi ứng dụng cần được duyệt bằng PIN một lần, có hiệu lực 120 giây. Không chia sẻ PIN qua chat.",18,52,742,46)?;
+        button("Ghép và chạy · Desktop", PIN_DESKTOP,18,104,322)?;
+        button("Ghép và chạy · Desktop, tệp và PowerShell", PIN_DEV,350,104,409)?;
+        label("2. Dùng URL dưới đây với OAuth (DCR + PKCE S256) trong ChatGPT, Gemini hoặc Antigravity.",18,159,742,38)?;
+        let pin_url = field("", ES_READONLY as u32, 215, 18, 201, 556)?;
+        button("Sao chép URL", PIN_COPY,585,198,174)?;
+        label("3. Nếu Gemini hoặc ChatGPT cấp URI chuyển hướng riêng, dán URI từ ứng dụng vào đây. Chỉ duyệt khi đúng ứng dụng của bạn, rồi kết nối lại.",18,247,742,44)?;
+        let pin_callback = field("",0,216,18,295,556)?;
+        button("Duyệt redirect", PIN_REDIRECT,585,292,174)?;
+        label("4. Mở AgentBridge từ khay hệ thống → Cấu hình. Đối chiếu mã yêu cầu, lấy PIN rồi nhập trên trang OAuth đúng tên miền. Có thể thu hồi phiên tại cùng vị trí.",18,348,742,60)?;
         section.set(None);
         button("Quay lại", PREVIOUS, 18, 436, 112)?;
         button("Kiểm tra kết nối", CHECK, 138, 436, 152)?;
@@ -610,7 +628,7 @@ impl View {
         let profile = shared_profile::Profile::load()?;
         let paired = profile
             .as_ref()
-            .is_some_and(|profile| pairing_only || profile.setup_workspace.is_some());
+            .is_some_and(|profile| pairing_only || profile.setup_workspace.is_some() || host.as_ref().and_then(|h| h.pin_device.as_ref()) == Some(&profile.device_id));
 
         let mut view = Self {
             window,
@@ -623,6 +641,7 @@ impl View {
             confirm_code,
             feedback,
             pages: pages.into_inner(),
+            pin_host, pin_callback, pin_url,
             page: if pairing_only { 3 } else { 0 },
             progress,
             ngrok_api_token,
@@ -642,7 +661,8 @@ impl View {
             public_ready: pairing_only,
             blocked: !pairing_only
                 && (data::rust_data().join("shared-host.json").exists()
-                    || profile
+                    || pin_host && !paired
+                    || !pin_host && profile
                         .as_ref()
                         .is_some_and(|profile| profile.setup_workspace.is_none())),
             pairing_only,
@@ -659,16 +679,16 @@ impl View {
         } else if view.blocked {
             view.status("Tìm thấy cấu hình self-host hoặc pairing cũ. Wizard không thay thế; dùng Windows user riêng để thiết lập mới.");
         } else {
-            view.page = draft.resume_page(host.is_some(), paired);
+            view.page = if pin_host { 5 } else { draft.resume_page(host.is_some(), paired) };
             if host.is_some() {
                 view.refresh_until = Some(Instant::now() + Duration::from_secs(120));
             } else if view.page == 1 {
                 view.status(
-                    "Đã khôi phục URL ngrok và authtoken được Windows bảo vệ. Tiếp tục với Auth0.",
+                    "Đã khôi phục URL ngrok và authtoken được Windows bảo vệ. Chọn OAuth/PIN hoặc Auth0.",
                 );
             }
         }
-        if !pairing_only {
+        if !pairing_only && !pin_host {
             view.describe_access();
         }
         view.show_page();
@@ -687,7 +707,7 @@ impl View {
     fn show_page(&self) {
         let titles = [
             "Kết nối ngrok",
-            "Cấu hình Auth0",
+            "Chọn OAuth/PIN hoặc Auth0",
             "OAuth client cho ChatGPT",
             "Kết nối ChatGPT và ghép máy",
             "Full Access trên Windows",
@@ -701,6 +721,9 @@ impl View {
                 }
             }
             titles[3].to_owned()
+        } else if self.page == 5 {
+            set(self.pin_url, &origin(&read(self.endpoint)).map(|u| format!("{}pin/mcp",u)).unwrap_or_default());
+            "OAuth/PIN độc lập · Ghép máy cục bộ".to_owned()
         } else {
             format!(
                 "Bước {} / {}   ·   {}",
@@ -761,6 +784,7 @@ impl View {
 
     fn buttons(&self) {
         for id in [
+            PIN_MODE, PIN_DEV, PIN_DESKTOP, PIN_COPY, PIN_REDIRECT,
             INSTALL,
             SAVE,
             CHECK,
@@ -786,8 +810,10 @@ impl View {
             PACK_REPAIR,
         ] {
             let enabled = match id {
-                PREVIOUS => self.page > 0,
-                NEXT => self.page + 1 < self.pages.len(),
+                PIN_MODE | PIN_DEV | PIN_DESKTOP => !self.blocked && !self.hosted && self.job.is_none(),
+                PIN_COPY | PIN_REDIRECT => self.pin_host && !self.blocked && self.job.is_none(),
+                PREVIOUS => !self.pin_host && self.page > 0 && self.job.is_none(),
+                NEXT => self.page < 4 && self.job.is_none(),
                 PAIR => {
                     !self.blocked
                         && self.public_ready
@@ -894,12 +920,13 @@ impl View {
                 );
             }
             PREVIOUS | NEXT => {
-                let next = if id == NEXT {
+                if self.pin_host || self.job.is_some() || self.pairing_only { return Ok(()) }
+                let next = if self.page == 5 && id == PREVIOUS { 1 } else if id == NEXT {
                     self.page + 1
                 } else {
                     self.page.saturating_sub(1)
                 };
-                if next < self.pages.len() {
+                if next < 5 {
                     self.page = next;
                     self.show_page();
                 }
@@ -972,7 +999,46 @@ impl View {
         if self.job.is_some() || self.blocked {
             return Ok(());
         }
+        if self.pin_host && !matches!(id, PIN_COPY | PIN_REDIRECT | CHECK | RESTART_HOST) {
+            return Ok(());
+        }
         match id {
+            PIN_MODE if !self.hosted && !self.pairing_only && self.page == 1 => {
+                self.page = 5;
+                self.show_page();
+            }
+            PIN_COPY if self.pin_host => {
+                arboard::Clipboard::new()?.set_text(read(self.pin_url))?;
+                self.status("Đã sao chép URL /pin/mcp.");
+            }
+            PIN_REDIRECT if self.pin_host => {
+                let uri = read(self.pin_callback).trim().to_owned();
+                let list = local_pin::callbacks(&uri)?;
+                if self.confirm(w!("Cho phép chuyển hướng OAuth"), &format!(
+                    "Chỉ duyệt các URI chính xác của ứng dụng bạn đang kết nối.\n{}", list.join("\n"))) {
+                    local_pin::approve_callback(&file("pin-only/redirects.json"), &uri)?;
+                    self.status("Đã lưu redirect. Kết nối lại ứng dụng, không cần khởi động lại.");
+                }
+            }
+            PIN_DESKTOP | PIN_DEV if self.page == 5 && !self.hosted && !self.pairing_only => {
+                let draft = self.draft();
+                let public = origin(&draft.public_origin)?;
+                let approval = if id == PIN_DEV {
+                    local_pin::Approval::Development
+                } else {
+                    local_pin::Approval::Desktop
+                };
+                let rights = crate::shared::preset_notice(id == PIN_DEV, &file("pin-only/devices.json"));
+                if self.confirm(w!("Chủ máy xác nhận ghép và cấp quyền"), &format!(
+                    "Tạo chủ máy cục bộ và ghép Windows này với {public}pin/mcp qua ngrok?\nCác phiên được bạn duyệt PIN sẽ có {} Chỉ đồng ý nếu bạn là chủ máy và kiểm soát tên miền này.\nngrok: {}",rights,draft.ngrok.display())) {
+                    self.start(async move {
+                        ngrok_config()?;
+                        let host = local_pin::install(&data::rust_data(), &draft, approval)?;
+                        start_host(&host)?;
+                        Ok(Reply::Started(host))
+                    });
+                }
+            }
             PACK_CHECK => {
                 self.status("Đang kiểm tra catalog theo từng provider…");
                 self.start(async { Ok(Reply::PackChecked(crate::setup_pack::inspect().await?)) });
@@ -1268,13 +1334,15 @@ impl View {
                 }
                 Ok(Reply::Started(host)) => {
                     self.hosted = true;
+                    self.pin_host = host.pin_device.is_some();
+                    self.paired |= self.pin_host;
                     self.show_origin(&host.public_origin);
                     set(self.issuer, &host.issuer);
-                    if let Ok(state) = load_client_setup(Some(&host)) {
+                    if !self.pin_host && let Ok(state) = load_client_setup(Some(&host)) {
                         set(self.callback, &state.callback);
                         set(self.client_id, &state.client_id);
                     }
-                    self.page = 2;
+                    self.page = if self.pin_host {5} else {2};
                     self.show_page();
                     self.refresh_until = Some(now + Duration::from_secs(120));
                     self.status("Đã lưu cấu hình. Đang đợi Gateway và ngrok sẵn sàng.");
@@ -1283,6 +1351,7 @@ impl View {
                     self.public_ready = state == SetupStatus::PublicReady;
                     self.paired = !self.public_ready;
                     self.status(match state {
+                        SetupStatus::PinOnline => "OAuth/PIN, HTTPS và Windows Agent đã online. Sao chép URL để kết nối.",
                         SetupStatus::PublicReady => "TLS, OAuth challenge và WebSocket đã đạt. Tạo plugin trong ChatGPT, rồi lấy mã ghép.",
                         SetupStatus::Paired => "Đã ghép thật. Đang đợi Windows Agent online.",
                         SetupStatus::Online => "Agent online. Gọi fs_read với path hello.txt trong ChatGPT để hoàn tất.",
@@ -1291,7 +1360,7 @@ impl View {
                     });
                     if matches!(
                         state,
-                        SetupStatus::Verified | SetupStatus::PublicReady | SetupStatus::FullAccess
+                        SetupStatus::PinOnline | SetupStatus::Verified | SetupStatus::PublicReady | SetupStatus::FullAccess
                     ) {
                         self.refresh_until = None;
                     }
@@ -1323,7 +1392,7 @@ impl View {
                 Ok(Reply::TunnelVerified(draft)) => {
                     self.show_origin(&draft.public_origin);
                     set(self.ngrok, &draft.ngrok.to_string_lossy());
-                    self.status("HTTPS đã tới đúng health endpoint trên máy này. Đã lưu URL và authtoken bằng DPAPI. Tiếp tục sang Auth0.");
+                    self.status("HTTPS đã tới đúng health endpoint trên máy này. Đã lưu URL và authtoken bằng DPAPI. Tiếp tục để chọn OAuth/PIN hoặc Auth0.");
                 }
                 Ok(Reply::Auth0ClientCreated(client_id)) => {
                     set(self.client_id, &client_id);

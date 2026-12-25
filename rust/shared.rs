@@ -43,8 +43,13 @@ use crate::{
 const SCOPES: [&str; 3] = ["files:read", "files:write", "dev:execute"];
 #[path = "shared_images.rs"]
 mod images;
+#[path="shared_trust.rs"]
+mod trust;
 #[path = "shared_pin.rs"]
 mod pin;
+#[cfg(feature = "dev-execution")]
+#[path = "execution_cancel.rs"]
+mod batch_cancel;
 
 pub(crate) fn pin_ipc(cmd: &str) -> Result<Value> {
     pin::Service::ipc_call(cmd)
@@ -55,7 +60,7 @@ struct Gateway {
     issuer: String,
     resource: String,
     challenge: HeaderValue,
-    auth: Auth,
+    auth: Option<Auth>,
     store: Mutex<Store>,
     agents: Agents,
     setup_read_only: bool,
@@ -74,6 +79,12 @@ const DESKTOP_ONLY: &[&str] = &[
     "screen_right_click",
     "window_click",
     "screen_scroll",
+    "mouse_move",
+    "ui_tree",
+    "ui_find",
+    "ui_click",
+    "ui_set_value",
+    "window_resize",
     "mouse_down",
     "mouse_up",
     "key_down",
@@ -88,6 +99,8 @@ const DESKTOP_ONLY: &[&str] = &[
 
 // Separate opt-in for a single desktop preset. Never derive permissions from a prefix.
 const OWNER_DEV: &[&str] = &[
+    "clipboard_read",
+    "clipboard_write",
     "fs_read",
     "fs_read_range",
     "fs_batch_read",
@@ -113,8 +126,32 @@ const OWNER_DEV: &[&str] = &[
     "powershell_cancel",
 ];
 
-fn preset_allows(name: &str, development: bool) -> bool {
+pub(crate) fn preset_allows(name: &str, development: bool) -> bool {
     DESKTOP_ONLY.contains(&name) || (development && OWNER_DEV.contains(&name))
+}
+
+fn execution_enabled(store_file: &std::path::Path) -> bool {
+    cfg!(feature = "dev-execution") && store_file.with_file_name("execution.dev").is_file()
+}
+
+// The notice describes a preset, never grants it. Only static text enters the PIN HTML.
+pub(crate) fn preset_notice(development: bool, store_file: &std::path::Path) -> String {
+    preset_rights(development, development && execution_enabled(store_file))
+}
+
+fn preset_rights(development: bool, batch: bool) -> String {
+    let desktop = DESKTOP_ONLY.len();
+    if !development {
+        return format!("{desktop} công cụ để xem và điều khiển desktop.");
+    }
+    let count = desktop + OWNER_DEV.len() + usize::from(batch);
+    let mut notice = format!(
+        "{count} công cụ để xem và điều khiển desktop, đọc và ghi văn bản clipboard có bảo vệ, đọc, ghi, xóa tệp và chạy PowerShell với quyền người dùng Windows."
+    );
+    if batch {
+        notice.push_str(" Trong đó, execute chạy nhiều bước trong một yêu cầu. Mỗi bước vẫn phải có quyền. Duyệt lô nhạy cảm trên client MCP trừ khi chủ máy đã cấp trước đúng quyền.");
+    }
+    notice
 }
 
 impl Gateway {
@@ -177,8 +214,14 @@ pub async fn run() -> Result<()> {
         public.path() == "/",
         "Public Gateway address must not contain a path"
     );
-    let issuer = env::var("Security__OAuth__Authority")
-        .context("Set Security__OAuth__Authority to the Auth0 issuer")?;
+    let pin_only = env::var("AGENTBRIDGE_PIN_ONLY").as_deref() == Ok("1");
+    let issuer = if pin_only {
+        ensure!(env::var("AGENTBRIDGE_PIN_DEVICE").is_ok(), "Missing local PIN device");
+        public.origin().ascii_serialization()
+    } else {
+        env::var("Security__OAuth__Authority")
+            .context("Set Security__OAuth__Authority to the Auth0 issuer")?
+    };
     let resource = public.join("mcp")?.to_string();
     let audience = env::var("Security__OAuth__Audience").unwrap_or_else(|_| resource.clone());
     ensure!(!audience.trim().is_empty(), "OAuth audience is empty");
@@ -186,6 +229,7 @@ pub async fn run() -> Result<()> {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(shared_store::default_path);
     let setup_read_only = env::var("AGENTBRIDGE_SETUP_READ_ONLY").as_deref() == Ok("1");
+    ensure!(!pin_only || !setup_read_only, "Conflicting setup modes");
     let challenge = oauth_challenge(&public, &resource, setup_read_only)?;
     let store = Store::open(&store_path)?;
     let listener = tokio::net::TcpListener::bind(bind).await?;
@@ -199,7 +243,7 @@ pub async fn run() -> Result<()> {
         } else {
             None
         },
-        auth: Auth::new(&issuer, &audience).await?,
+        auth: if pin_only { None } else { Some(Auth::new(&issuer, &audience).await?) },
         issuer,
         resource,
         challenge,
@@ -217,6 +261,7 @@ pub async fn run() -> Result<()> {
             Ok(s.routes(&public))
         }) {
             Ok(routes) => app = app.merge(routes),
+            Err(error) if pin_only => return Err(error.context("Local PIN service unavailable")),
             Err(_) => eprintln!(
                 "PIN OAuth disabled: check pairing, local approval, DPAPI and interactive desktop"
             ),
@@ -285,18 +330,21 @@ fn app(gateway: Arc<Gateway>, public: &url::Url) -> Router {
     if gateway.images.is_some() {
         routes = routes.route("/capture/{token}", get(images::fetch));
     }
-    routes
-        .route("/healthz", get(health))
-        .route("/.well-known/oauth-protected-resource", get(metadata))
-        .route("/.well-known/oauth-protected-resource/mcp", get(metadata))
-        .route("/api/pairing/start", post(start_pairing))
-        .route("/api/pairing/confirm", post(confirm_pairing))
+    let routes = routes.route("/healthz", get(health))
         .route(
             "/api/pairing/self",
             get(device_status).delete(revoke_device),
         )
         .route("/api/pairing/catalog", get(device_catalog))
-        .route("/hubs/agent", get(connect_agent))
+        .route("/hubs/agent", get(connect_agent));
+    if gateway.auth.is_none() {
+        return routes.layer(DefaultBodyLimit::max(4096)).with_state(gateway);
+    }
+    routes
+        .route("/.well-known/oauth-protected-resource", get(metadata))
+        .route("/.well-known/oauth-protected-resource/mcp", get(metadata))
+        .route("/api/pairing/start", post(start_pairing))
+        .route("/api/pairing/confirm", post(confirm_pairing))
         .layer(DefaultBodyLimit::max(4096))
         .with_state(gateway)
         .merge(mcp_route)
@@ -325,11 +373,15 @@ async fn require_oauth(
     next: Next,
 ) -> Response {
     let mut response = if let Some(token) = bearer(request.headers()) {
-        match gateway.auth.verify(token).await {
+        let Some(auth) = &gateway.auth else { return StatusCode::NOT_FOUND.into_response() };
+        match auth.verify(token).await {
             Ok(mut claims) if claims.owner().is_some() => {
                 claims.capture_session = crate::tools::sha256(token.as_bytes());
                 request.headers_mut().remove(header::AUTHORIZATION);
                 request.extensions_mut().insert(claims);
+                #[cfg(feature = "dev-execution")]
+                { batch_cancel::forward(&gateway, request, next).await }
+                #[cfg(not(feature = "dev-execution"))]
                 next.run(request).await
             }
             Ok(_) => invalid_bearer(&gateway, "non_user_token"),
@@ -629,27 +681,27 @@ struct Bridge(Arc<Gateway>);
 const DEVICE_TOOLS: [(&str, &str, Option<&str>); 5] = [
     (
         "device_pair",
-        "Claims a Windows pairing code. Return the confirmation code for entry on the Windows computer.",
+        "Claim code. Return confirmation for entry on Windows.",
         Some("code"),
     ),
     (
         "device_list",
-        "Lists Windows devices owned by or shared with your account and their online status.",
+        "List owned/shared devices and online state.",
         None,
     ),
     (
         "device_status",
-        "Get the online status of a Windows device paired to your account.",
+        "Check one paired device. Omit ID for default.",
         Some("deviceId"),
     ),
     (
         "device_set_default",
-        "Selects a paired Windows device for tool calls that omit deviceId.",
+        "Set default device for calls without deviceId.",
         Some("pairedDeviceId"),
     ),
     (
         "device_unpair",
-        "Revokes a Windows device and its credential.",
+        "Unpair device and revoke credential.",
         Some("pairedDeviceId"),
     ),
 ];
@@ -657,27 +709,27 @@ const DEVICE_TOOLS: [(&str, &str, Option<&str>); 5] = [
 const ACCESS_TOOLS: [(&str, &str, &[&str]); 5] = [
     (
         "device_access_invite",
-        "Owner: create a one-time invitation for an existing device. Send the invite code privately to the intended recipient.",
+        "Owner: create one-time invite. Send privately to intended recipient.",
         &["deviceId", "role"],
     ),
     (
         "device_access_claim",
-        "Recipient: claim an invitation, then send its invite ID and confirmation code privately to the owner who invited you.",
+        "Recipient: claim invite. Privately return ID and confirmation code to inviting owner.",
         &["inviteCode"],
     ),
     (
         "device_access_confirm",
-        "Owner: approve the account that claimed an invitation using the confirmation code received privately from that recipient.",
+        "Owner: verify claimant and approve with privately received code.",
         &["inviteId", "confirmationCode"],
     ),
     (
         "device_access_list",
-        "Owner: list grants and pending invitations. Verify the claimed account before confirming an invitation.",
+        "Owner: check grants and pending claimants before approval.",
         &["deviceId"],
     ),
     (
         "device_access_revoke",
-        "Owner: revoke one account's grant without unpairing the device.",
+        "Owner: revoke one grant. Device stays paired.",
         &["deviceId", "grantId"],
     ),
 ];
@@ -781,6 +833,11 @@ impl ServerHandler for Bridge {
             .unwrap_or_default();
         let has_scope =
             claims.is_some_and(|claims| SCOPES.iter().any(|scope| claims.allows(scope)));
+        let trusted=owner.as_ref().zip(claims).and_then(|(o,c)|{
+            let id=self.preset_device(o,c)?;
+            let access=self.0.store.lock().unwrap().access(o,&id)?;
+            trust::policy(o,&id,c,&access)
+        });
         let native = TOOLS
             .iter()
             .filter(|tool| {
@@ -797,15 +854,18 @@ impl ServerHandler for Bridge {
                     .unwrap()
                     .insert(
                         "deviceId".into(),
-                        json!({"type":"string","description":"Optional paired Windows device ID."}),
+                        json!({"type":"string"}),
                     );
                 if tool.access==Access::DesktopWrite {
-                    schema["properties"]["inputSession"]=json!({"type":"string","format":"uuid","description":"Opaque token returned by the first down. Reuse it for subsequent input calls on this device."});
+                    schema["properties"]["inputSession"]=json!({"type":"string","format":"uuid","description":"Reuse first down token on this device."});
                     if tool.hold() && !matches!(tool.name,"mouse_down"|"key_down"){
                         schema["required"].as_array_mut().unwrap().push(json!("inputSession"));
                     }
                 }
-                let definition = Tool::new(tool.name, tool.description, schema);
+                let description=if trusted.is_some_and(|p|p.permits(tool.name)) && tool.description.contains("Ask the user") {
+                    tool.description.replace("Ask the user first.","Preapproved for this owner/device only. Respect client prompts.")
+                }else{tool.description.to_string()};
+                let definition = Tool::new(tool.name, description, schema);
                 #[cfg(feature = "dev-live-preview")]
                 let definition = if tool.name=="window_screenshot" {
                     definition.with_meta(rmcp::model::MetaObject(
@@ -866,15 +926,310 @@ impl ServerHandler for Bridge {
         {
             let development = self.development_allowed(o, &id, c);
             tools.retain(|tool| preset_allows(tool.name.as_ref(), development));
-        } else if let Some(owner) = owner.filter(|_| dev && (!setup || role.is_some())) {
-            tools.extend(self.external_tools(&owner));
+        } else if let Some(owner) = owner.as_ref().filter(|_| dev && (!setup || role.is_some())) {
+            tools.extend(self.external_tools(owner));
         } else {
             log_access("external_catalog_requires_dev_scope");
+        }
+        #[cfg(feature = "dev-execution")]
+        if has_scope && role.is_some() && self.batch_enabled()
+            && owner.as_ref().zip(claims).is_some_and(|(o, c)| {
+                self.preset_device(o, c).is_none_or(|id| self.development_allowed(o, &id, c))
+            })
+        {
+            tools.push(crate::execution::definition(true));
         }
         Ok(ListToolsResult::with_all_items(tools))
     }
 
     async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        #[cfg(feature = "dev-execution")]
+        if request.name == crate::execution::NAME {
+            return Ok(self
+                .batch(request,&context).await);
+        }
+        self.single(request, context).await
+    }
+}
+
+impl Bridge {
+    #[cfg(feature = "dev-execution")]
+    fn batch_enabled(&self) -> bool {
+        execution_enabled(&self.0.setup_access)
+    }
+
+    #[cfg(feature = "dev-execution")]
+    async fn batch(
+        &self,
+        mut request: CallToolRequestParams,
+        context: &RequestContext<RoleServer>,
+    ) -> CallToolResponse {
+        fn reject(code:&str,message:impl Into<String>)->CallToolResponse {error(code,message).into()}
+        let mut args=request.arguments.take().unwrap_or_default();
+        use crate::execution;
+        let Some((claims, owner)) = claims(context).and_then(|c| Some((c, c.owner()?))) else {
+            return reject("FORBIDDEN", "Sign in first.");
+        };
+        if !self.batch_enabled() || !SCOPES.iter().any(|s| claims.allows(s)) {
+            return reject("FORBIDDEN", "Batch execution is disabled.");
+        }
+        let Some(_registration) = batch_cancel::register(&self.0, claims, context) else {
+            return reject("INVALID_REQUEST", "Duplicate active request ID or batch capacity reached.");
+        };
+        let requested = args.remove("deviceId");
+        if requested.as_ref().is_some_and(|v| !v.is_string()) {
+            return reject("INVALID_REQUEST", "Invalid deviceId");
+        }
+        let requested = requested.as_ref().and_then(Value::as_str);
+        if claims
+            .pin_device
+            .as_deref()
+            .zip(requested)
+            .is_some_and(|(a, b)| a != b)
+        {
+            return reject("FORBIDDEN", "PIN device mismatch");
+        }
+        let id = match self.select(&owner, claims.pin_device.as_deref().or(requested)) {
+            Ok(id) => id,
+            Err((code, msg)) => return reject(code, msg),
+        };
+        if self.0.setup_read_only && self.0.full_access_device().as_ref() != Some(&id) {
+            return reject("FORBIDDEN", "Full Access required.");
+        }
+        let Some(grant) = self.0.store.lock().unwrap().access(&owner, &id) else {
+            return reject("FORBIDDEN", "Grant unavailable.");
+        };
+        let policy=trust::policy(&owner,&id,claims,&grant);
+        let route = match execution::inspect(&args) {
+            Err(e) if e["code"]=="CONFIRMATION_REQUIRED" && policy.is_some() && !args.contains_key("requestConfirmation")=>{
+                args.insert("requestConfirmation".into(),json!(true));
+                match execution::inspect(&args) {
+                    Ok(r) if policy.is_some_and(|p|p.covers(&r))=>r,
+                    _=>return CallToolResult::structured_error(e).into(),
+                }
+            }
+            Ok(r) => r,
+            Err(e) => return CallToolResult::structured_error(e).into(),
+        };
+        let meta = |name: String, mut args:Map<String,Value>| async {
+            if name != "device_list" {
+                args.insert("deviceId".into(), json!(id));
+            }
+            let request = CallToolRequestParams::new(name).with_arguments(args);
+            match self.single(request, context.clone()).await {
+                Ok(CallToolResponse::Complete(r)) => r,
+                _ => error("INTERNAL_ERROR", "Expected gateway result"),
+            }
+        };
+        let valid = {
+            let bridge = self.clone();
+            let id = id.clone();
+            let owner = owner.clone();
+            let claims = claims.clone();
+            let grant = grant.clone();
+            let names = route.names.clone();
+            Arc::new(move || {
+                if !bridge.batch_enabled()
+                    || claims.exp <= jsonwebtoken::get_current_timestamp()
+                    || claims.capture_live.as_ref().is_some_and(|f| !f())
+                    || (bridge.0.setup_read_only
+                        && bridge.0.full_access_device().as_ref() != Some(&id))
+                    || bridge.0.store.lock().unwrap().access(&owner, &id).as_ref() != Some(&grant)
+                    || (claims.pin_device.is_some() && !bridge.0.restricted_owner(&owner, &id))
+                {
+                    return false;
+                }
+                let preset = bridge.preset_device(&owner, &claims);
+                let restricted = preset.is_some() || bridge.0.restricted_owner(&owner, &id);
+                if restricted && !bridge.development_allowed(&owner, &id, &claims) {
+                    return false;
+                }
+                names.iter().all(|name| {
+                    if matches!(name.as_str(), "device_list" | "device_status") {
+                        return true;
+                    }
+                    TOOLS.iter().find(|t| t.name == name).is_some_and(|t| {
+                        claims.allows(scope_for(t.access))
+                            && grant.role.permits(t.access)
+                            && bridge.native_enabled(
+                                t.name,
+                                &id,
+                                &owner,
+                                &claims,
+                                preset.as_deref(),
+                                restricted,
+                            )
+                    })
+                })
+            })
+        };
+        if !valid() {
+            return reject("FORBIDDEN", "Batch tool, probe or grant denied.");
+        }
+        let identity=json!([owner,claims.pin_device,claims.capture_session,claims.exp,
+            SCOPES.map(|s|claims.allows(s)),format!("{grant:?}"),self.0.development_enabled(&id)]);
+        let trusted=policy.is_some_and(|p|p.covers(&route)) &&
+            request.request_state.is_none() && request.input_responses.is_none();
+        if !trusted && let Err(response)=execution::approval::confirm(&args,&request,context,&id,identity,true).await {
+            trust::audit(&owner,&id,"execute","review_required_or_denied");
+            return response;
+        }
+        if args.get("requestConfirmation")==Some(&Value::Bool(true)) {
+            trust::audit(&owner,&id,"execute",if trusted {"owner_trusted"} else {"client_approved"});
+        }
+        if !valid() || context.ct.is_cancelled() {return reject("FORBIDDEN","Batch grant no longer valid");}
+        if route.names.iter().all(|name| name.starts_with("device_")) {
+            let result = execution::run(args, &id, Some(context), None, |name, args| async {
+                if !valid() {
+                    return error("FORBIDDEN", "Grant expired.");
+                }
+                meta(name, args).await
+            })
+            .await;
+            return (if valid() {
+                result
+            } else {
+                error("FORBIDDEN", "Grant expired.")
+            }).into();
+        }
+        // Keep the caller's other paired devices off the agent connection.
+        let mut devices = None;
+        for name in route.names.iter().filter(|n| n.starts_with("device_")) {
+            let r = meta(name.clone(), Map::new()).await;
+            if r.is_error == Some(true) {
+                return r.into();
+            }
+            if name == "device_list" {
+                let [ContentBlock::Text(text)] = r.content.as_slice() else {
+                    return reject("INVALID_RESULT", "Invalid device list");
+                };
+                devices = serde_json::from_str::<Value>(&text.text).ok();
+                if devices.is_none() {
+                    return reject("INVALID_RESULT", "Invalid device list");
+                }
+            }
+        }
+        let capture = claims.allows(scope_for(Access::DesktopRead))
+            && self
+                .dispatch_authorization(&owner, &id, Access::DesktopRead, true)
+                .is_some();
+        let token = context.meta.get_progress_token();
+        let steps = args["steps"].as_array().unwrap().len();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let progress = token.is_some().then_some(tx);
+        let deadline_ms = execution::now_ms() + route.timeout.as_millis() as u64;
+        let mut command = json!({"commandId":Uuid::new_v4().to_string(),"commandType":execution::COMMAND,"deviceId":id,"progress":token.is_some(),
+            "plan":args,"grant":{"tools":route.names,"expiry":claims.exp,"deadline_ms":deadline_ms,"capture":capture,"screen":capture && grant.is_owner()}});
+        if args.get("requestConfirmation")==Some(&Value::Bool(true)) {
+            command["grant"]["approved_plan"]=json!(execution::approval::digest(&args));
+        }
+        let check = valid.clone();
+        let dispatch = async {
+            let _lane = if route.input {
+                Some(execution::lane(&id).await)
+            } else {
+                None
+            };
+            self.0
+                .agents
+                .invoke_with_progress(
+                    &id,
+                    command,
+                    None,
+                    Some(Box::new(move || check())),
+                    progress,
+                )
+                .await
+        };
+        let notify = |n: usize| {
+            let token = token.clone();
+            async move {
+                if let Some(token) = token {
+                    let message = rmcp::model::ProgressNotificationParam::new(token, n as f64)
+                        .with_total(steps as f64);
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(30),
+                        context.peer.notify_progress(message),
+                    )
+                    .await;
+                }
+            }
+        };
+        let mut last = 0;
+        let timeout = tokio::time::sleep(route.timeout);
+        tokio::pin!(timeout, dispatch);
+        let mut response = loop {
+            tokio::select! {biased;
+                _=context.ct.cancelled()=>return reject("COMMAND_CANCELLED","Batch cancelled."),
+                _=&mut timeout=>return reject("BATCH_TIMEOUT","Batch deadline exceeded."),
+                r=&mut dispatch=>break match r{Ok(v)=>v,Err(e)=>return reject("DEVICE_UNAVAILABLE",e.to_string())},
+                Some(n)=rx.recv(),if token.is_some()=>{
+                    if n>last && n<=steps {notify(n).await;last=n;}
+                }
+            }
+        };
+        if !valid() {
+            return reject("FORBIDDEN", "Batch access expired or revoked.");
+        }
+        if response["success"] != true {
+            return CallToolResult::structured_error(response["error"].take()).into();
+        }
+        let mut data = response["data"].take();
+        if let Some(devices) = devices
+            && let Some(rows) = data["steps"].as_array_mut()
+        {
+            for row in rows {
+                if row["status"] == "ok" && route.lists.iter().any(|id| row["id"] == *id) {
+                    row["data"] = devices.clone();
+                }
+            }
+        }
+        let mut reply = if response["failed"] == true {
+            CallToolResult::structured_error(data)
+        } else {
+            CallToolResult::structured(data)
+        };
+        if capture && let Some(images) = response["images"].as_array() {
+            for image in images.iter().take(4) {
+                if let Ok(block @ ContentBlock::Image(_)) = serde_json::from_value(image.clone()) {
+                    reply.content.push(block)
+                }
+            }
+        }
+        if let Some(done) = reply
+            .structured_content
+            .as_ref()
+            .and_then(|v| v["steps"].as_array())
+            .map(Vec::len)
+            && done > last
+            && done <= steps
+        {
+            notify(done).await;
+        }
+        reply.into()
+    }
+
+    fn native_enabled(
+        &self,
+        name: &str,
+        id: &str,
+        owner: &Owner,
+        claims: &Claims,
+        preset: Option<&str>,
+        restricted: bool,
+    ) -> bool {
+        !restricted
+            || DESKTOP_ONLY.contains(&name)
+            || (OWNER_DEV.contains(&name)
+                && preset.is_none_or(|selected| selected == id)
+                && self.development_allowed(owner, id, claims))
+    }
+
+    async fn single(
         &self,
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
@@ -1074,13 +1429,18 @@ impl ServerHandler for Bridge {
             Ok(id) => id,
             Err((code, message)) => return Ok(error(code, message).into()),
         };
+        #[cfg(feature = "dev-execution")]
+        let _lane = if tool.access == Access::DesktopWrite {
+            tokio::select! {
+                _ = context.ct.cancelled() => return Ok(error("COMMAND_CANCELLED", "Cancelled").into()),
+                guard = crate::execution::lane(&id) => Some(guard),
+            }
+        } else {
+            None
+        };
         let extended = !DESKTOP_ONLY.contains(&tool.name)
             && (preset.is_some() || self.0.restricted_owner(&owner, &id));
-        if extended
-            && (!OWNER_DEV.contains(&tool.name)
-                || preset.as_ref().is_some_and(|selected| *selected != id)
-                || !self.development_allowed(&owner, &id, claims))
-        {
+        if !self.native_enabled(tool.name, &id, &owner, claims, preset.as_deref(), extended) {
             return Ok(error("FORBIDDEN", "Tool disabled on this device.").into());
         }
         let sample =
@@ -1099,6 +1459,10 @@ impl ServerHandler for Bridge {
             )
             .into());
         };
+        let actual_access=self.0.store.lock().unwrap().access(&owner,&id);
+        if actual_access.is_some_and(|a|trust::policy(&owner,&id,claims,&a).is_some_and(|p|p.permits(tool.name))) {
+            trust::audit(&owner,&id,tool.name,"owner_trusted");
+        }
         let gateway = Arc::downgrade(&self.0);
         let target = id.clone();
         let caller = owner.clone();
@@ -1172,12 +1536,7 @@ impl ServerHandler for Bridge {
         } else {
             authorize
         };
-        if tool.name == "screen_double_click" {
-            args.insert("clickCount".into(), json!(2));
-        }
-        if tool.name == "screen_right_click" {
-            args.insert("button".into(), json!("right"));
-        }
+        tool.apply_alias(&mut args);
         args.insert("commandId".into(), json!(Uuid::new_v4().to_string()));
         if let Some(token) = input {
             let digest =
@@ -1687,6 +2046,10 @@ mod tests {
     use super::*;
 
     type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+    #[cfg(feature = "dev-execution")]
+    mod execution {
+        include!("execution_shared_tests.rs");
+    }
     pub(super) mod gemini {
         include!("shared_images_tests.rs");
     }
@@ -1741,7 +2104,7 @@ mod tests {
                 issuer: issuer.url().into(),
                 resource,
                 challenge,
-                auth: issuer.auth().await?,
+                auth: Some(issuer.auth().await?),
                 store: Mutex::new(Store::open(&store_dir.path().join("devices.json"))?),
                 agents: Agents::default(),
                 setup_read_only,
@@ -2020,7 +2383,7 @@ mod tests {
             include_str!("../tests/rust-shared-baseline.txt")
                 .lines()
                 .collect();
-        assert_eq!(baseline.len(), 187);
+        assert_eq!(baseline.len(), 191);
         assert_eq!(
             tools.len(),
             87,
@@ -2057,7 +2420,7 @@ mod tests {
             .filter_map(|tool| tool["name"].as_str())
             .collect();
         assert_eq!(actual, baseline);
-        eprintln!("Shared tools/list definitions matched 187 baseline names");
+        eprintln!("Shared tools/list definitions matched 191 baseline names");
 
         for (tool, args) in [
             ("chrome-devtools.list_pages", json!({})),
@@ -2428,10 +2791,10 @@ mod tests {
         let marker = dir.join(format!("{id}.owner-dev"));
         std::fs::write(dir.join(format!("{id}.desktop-only")), "")?;
         std::fs::write(&marker, "wrong")?;
-        assert_eq!(owner.list().await?["tools"].as_array().unwrap().len(), 21);
+        assert_eq!(owner.list().await?["tools"].as_array().unwrap().len(), 27);
         std::fs::write(&marker, &id)?;
         let catalog = owner.list().await?;
-        assert_eq!(catalog["tools"].as_array().unwrap().len(), 44);
+        assert_eq!(catalog["tools"].as_array().unwrap().len(), 52);
         for name in DESKTOP_ONLY.iter().chain(OWNER_DEV) {
             assert!(listed(&catalog, name).is_some(), "{name}");
         }
@@ -2480,6 +2843,26 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "Requires the paired Windows owner-dev device and SHARED_TEST_ORIGIN"]
+    async fn live_owner_device_discovery() -> Result<()> {
+        let origin = url::Url::parse(&std::env::var("SHARED_TEST_ORIGIN")?)?;
+        let profile = crate::shared_profile::Profile::load()?.expect("paired device");
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let catalog = profile.catalog(&client, &origin).await?;
+        assert!(catalog.online);
+        assert!(catalog.external.is_empty());
+        // The pairing endpoint describes native tools. MCP adds execute separately.
+        assert_eq!(catalog.built_in.len(), DESKTOP_ONLY.len() + OWNER_DEV.len());
+        for name in DESKTOP_ONLY.iter().chain(OWNER_DEV) {
+            assert!(catalog.built_in.iter().any(|item| item == name), "{name}");
+        }
+        println!("Online, {} native tools including mouse_move", catalog.built_in.len());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn desktop_only_catalog_reload() -> Result<()> {
         let issuer = Issuer::start().await?;
         let gateway = TestGateway::start(&issuer).await?;
@@ -2493,13 +2876,14 @@ mod tests {
         assert!(listed(&mcp.list().await?, "fetch-mcp.fetch").is_some());
         std::fs::write(&marker, "")?;
         let catalog = mcp.list().await?;
-        assert_eq!(DESKTOP_ONLY.len(), 21);
+        assert_eq!(DESKTOP_ONLY.len(), 27);
         for name in [
             "screen_click",
             "screen_right_click",
             "screen_double_click",
             "window_click",
             "screen_scroll",
+            "mouse_move",
             "window_focus",
             "screen_drag",
             "window_drag",
@@ -2508,7 +2892,7 @@ mod tests {
         ] {
             let schema = &listed(&catalog, name).unwrap()["inputSchema"];
             let option = &schema["properties"]["autoScreenshot"];
-            assert_eq!(option["default"], "off");
+            assert!(option.get("default").is_none());
             assert_eq!(
                 option["enum"],
                 json!(["off", "window", "adaptive", "sheet"])
@@ -2638,7 +3022,7 @@ mod tests {
                 .iter()
                 .filter(|t| t.schema()["properties"].get("autoScreenshot").is_some())
                 .count(),
-            10
+            11
         );
     }
 

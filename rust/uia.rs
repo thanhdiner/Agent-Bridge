@@ -70,6 +70,7 @@ impl Selector {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Args {
+    expected_process_id: Option<u32>,
     window_handle: String,
     max_depth: Option<i32>,
     max_nodes: Option<i32>,
@@ -185,6 +186,7 @@ pub fn execute(command: &str, args: Value) -> ToolResult {
     }
     let args: Args = parse(args)?;
     let window = desktop::handle(&args.window_handle)?;
+    desktop::guard_pid(window, args.expected_process_id)?;
     let process = desktop::pid(window);
     let _com = Com::enter()?;
     let automation = automation()?;
@@ -241,7 +243,7 @@ pub fn execute(command: &str, args: Value) -> ToolResult {
             });
             Ok(
                 json!({"windowHandle":desktop::hex(window),"processId":process,"matches":hits,
-                "count":hits.len(),"visitedNodes":tree.seen,"maxDepth":depth,"maxResults":max_results,
+                "found":!hits.is_empty(),"absent":hits.is_empty() && !tree.truncated && !more,"count":hits.len(),"visitedNodes":tree.seen,"maxDepth":depth,"maxResults":max_results,
                 "truncated":tree.truncated || more}),
             )
         }
@@ -262,6 +264,7 @@ pub fn execute(command: &str, args: Value) -> ToolResult {
             if focus {
                 desktop::require_foreground(window)?;
             }
+            desktop::shell::require_input_desktop(&[window])?;
             node["clickMethod"] = json!(activate(&element)?);
             node["windowHandle"] = json!(desktop::hex(window));
             node["occurrenceIndex"] = json!(args.selector.occurrence_index);

@@ -10,6 +10,7 @@ name = "agentbridge"
 path = "rust/main.rs"
 
 [features]
+dev-execution = ["rmcp/elicitation"]
 dev-capture = []
 dev-live-preview = ["dev-capture"]
 

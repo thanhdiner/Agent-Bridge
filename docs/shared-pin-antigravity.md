@@ -8,15 +8,15 @@ ChatGPT tiếp tục dùng `/mcp` và Auth0. Trên máy chủ Shared chạy bằ
 2. Khởi động lại Shared theo quy trình cập nhật. Kiểm tra `/healthz`, discovery của cả hai resource và phản hồi 401 khi thiếu token. Chỉ tiến trình gateway được supervisor cấp cấu hình PIN. Không đặt biến môi trường PIN toàn máy.
 3. Trong Antigravity thêm MCP HTTP với `serverUrl` là origin của Shared ghép với `/pin/mcp`. Không thêm header tĩnh. Chọn Authenticate cho đúng server. Callback Release phải khớp chính xác `https://antigravity.google/oauth-callback`. Dùng PKCE S256.
 4. Trong **AgentBridge Rust → Cấu hình** kiểm tra nhãn PRODUCTION, client Antigravity, tên miền và mã yêu cầu 8 ký tự khớp trang phê duyệt. Bấm **Làm mới PIN** nếu cần. Chỉ người dùng bấm **Lấy / Copy PIN**, nhập mã 8 chữ số vào trang cùng origin rồi bấm **Cho phép**. Không gửi PIN qua chat. Mã dùng một lần, hết hạn sau 120 giây. Giao diện yêu cầu Windows loại PIN khỏi lịch sử và đồng bộ clipboard. Mã có thể vẫn nằm trong clipboard hiện tại.
-5. Kiểm tra 21 tool cơ bản hoặc 44 tool khi đã cấp đủ quyền phát triển. Thử ảnh sau thao tác trên cửa sổ synthetic ở từng client.
+5. Kiểm tra 27 tool cơ bản hoặc 52 tool khi đã cấp đủ quyền phát triển (53 nếu bật `execute`). Thử ảnh sau thao tác trên cửa sổ synthetic ở từng client.
 
 ## Quyền phát triển của chủ thiết bị
 
 Chỉ khi chủ thiết bị đồng ý, quản trị viên có thể thêm file `<deviceId>.owner-dev` cạnh `<deviceId>.desktop-only`. Nội dung phải đúng ID thiết bị ASCII, không BOM và không xuống dòng. Giữ nguyên file `.desktop-only`. Khi dùng chế độ setup, vẫn cần Full Access tại máy đích.
 
-ChatGPT dùng token Auth0 với các scope đã cấp. Antigravity cần xác thực lại bằng PIN để duyệt cả `files:read`, `files:write` và `dev:execute`. Kiểm tra cảnh báo PowerShell trên trang duyệt. Token PIN cũ vẫn chỉ có 21 tool kể cả sau khi refresh. Quyền phát triển cho phép sửa, xóa tệp và chạy PowerShell với quyền của tài khoản Windows. Giới hạn thư mục làm việc không cô lập toàn bộ tiến trình PowerShell. Chỉ phê duyệt trên máy tin cậy.
+ChatGPT dùng token Auth0 với các scope đã cấp. Antigravity cần xác thực lại bằng PIN để duyệt cả `files:read`, `files:write` và `dev:execute`. Kiểm tra cảnh báo PowerShell trên trang duyệt. Token PIN cũ vẫn chỉ có 27 tool kể cả sau khi refresh. Quyền phát triển cho phép sửa, xóa tệp và chạy PowerShell với quyền của tài khoản Windows. Giới hạn thư mục làm việc không cô lập toàn bộ tiến trình PowerShell. Chỉ phê duyệt trên máy tin cậy.
 
-Đổi tên riêng file `.owner-dev` sang đuôi `.off` để quay lại 21 tool. Làm mới danh sách trên từng client. Muốn vô hiệu hóa cả các phiên PIN đã cấp trước khi bật lại, dùng **Thu hồi phiên**. Thay đổi catalog không hủy tiến trình đã bắt đầu.
+Đổi tên riêng file `.owner-dev` sang đuôi `.off` để quay lại 27 tool. Làm mới danh sách trên từng client. Muốn vô hiệu hóa cả các phiên PIN đã cấp trước khi bật lại, dùng **Thu hồi phiên**. Thay đổi catalog không hủy tiến trình đã bắt đầu.
 
 ## Vận hành và khôi phục
 

@@ -31,7 +31,15 @@ struct Connection {
     external: BTreeMap<String, Tool>,
 }
 
+#[cfg(feature = "dev-execution")]
+struct BatchWatch {
+    check: Box<dyn Fn() -> bool + Send>,
+    last: time::Instant,
+    progress: Option<mpsc::Sender<usize>>,
+}
 struct Job {
+    #[cfg(feature = "dev-execution")]
+    progress: Option<mpsc::Sender<usize>>,
     command: Value,
     reply: oneshot::Sender<Value>,
     expected_tool: Option<Tool>,
@@ -106,8 +114,29 @@ impl Agents {
         expected_tool: Option<Tool>,
         authorize: Option<Box<dyn Fn() -> bool + Send>>,
     ) -> Result<Value> {
+        self.invoke_with_progress(
+            id,
+            command,
+            expected_tool,
+            authorize,
+            #[cfg(feature = "dev-execution")]
+            None,
+        )
+        .await
+    }
+
+    pub async fn invoke_with_progress(
+        &self,
+        id: &str,
+        command: Value,
+        expected_tool: Option<Tool>,
+        authorize: Option<Box<dyn Fn() -> bool + Send>>,
+        #[cfg(feature = "dev-execution")] progress: Option<mpsc::Sender<usize>>,
+    ) -> Result<Value> {
         let external = command["commandType"] == SHARED_COMMAND;
         let timeout_seconds = match command["commandType"].as_str() {
+            #[cfg(feature = "dev-execution")]
+            Some(crate::execution::COMMAND) => 125,
             Some(SHARED_COMMAND) => 125,
             Some(
                 "ChromeTargetsListCommand"
@@ -195,6 +224,8 @@ impl Agents {
         };
         let (reply, receiver) = oneshot::channel();
         match sender.try_send(Job {
+            #[cfg(feature = "dev-execution")]
+            progress,
             command,
             reply,
             expected_tool,
@@ -339,9 +370,15 @@ async fn serve(
     registration: &Registration<'_>,
 ) -> Result<()> {
     let mut pending = HashMap::<String, oneshot::Sender<Value>>::new();
+    #[cfg(feature = "dev-execution")]
+    let mut batches = HashMap::<String, BatchWatch>::new();
     let mut sessions = HashMap::<String, InputWatch>::new();
     let mut requests = HashMap::<String, String>::new();
-    let mut check = time::interval(Duration::from_millis(200));
+    let mut check = time::interval(Duration::from_millis(if cfg!(feature = "dev-execution") {
+        50
+    } else {
+        200
+    }));
     check.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut ping = time::interval(Duration::from_secs(10));
     ping.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -349,12 +386,26 @@ async fn serve(
     loop {
         while let Some(message) = frame(&mut input)? {
             match message["type"].as_u64() {
+                #[cfg(feature = "dev-execution")]
+                Some(1) if message["target"] == "BatchProgress" => {
+                    let args = &message["arguments"];
+                    if let Some(tx) = args[0]
+                        .as_str()
+                        .and_then(|id| batches.get(id))
+                        .and_then(|b| b.progress.as_ref())
+                        && let Some(n @ 1..=32) = args[1].as_u64()
+                    {
+                        let _ = tx.try_send(n as usize);
+                    }
+                }
                 Some(1) if message["target"] == "SubmitResult" => {
                     let result = &message["arguments"][0];
                     if let Some(reply) = result["commandId"]
                         .as_str()
                         .and_then(|key| pending.remove(key))
                     {
+                        #[cfg(feature = "dev-execution")]
+                        batches.remove(result["commandId"].as_str().unwrap());
                         let key = requests.remove(result["commandId"].as_str().unwrap());
                         if reply.send(result.clone()).is_err()
                             && let Some(key) = key
@@ -376,10 +427,28 @@ async fn serve(
             }
         }
 
+        #[cfg(feature = "dev-execution")]
+        let watching = !batches.is_empty();
+        #[cfg(not(feature = "dev-execution"))]
+        let watching = false;
         tokio::select! {
             biased;
             _ = stopped.changed() => return Ok(()),
-            _ = check.tick(), if !sessions.is_empty() || !requests.is_empty()=>{
+            _ = check.tick(), if watching || !sessions.is_empty() || !requests.is_empty()=>{
+                #[cfg(feature="dev-execution")]
+                for id in batches.keys().cloned().collect::<Vec<_>>(){
+                    let BatchWatch{check:valid,last,..}=batches.get_mut(&id).unwrap();
+                    if pending.get(&id).is_none_or(|p|p.is_closed()) || !valid(){
+                        batches.remove(&id);
+                        if let Some(reply)=pending.remove(&id){
+                            let _=reply.send(json!({"commandId":id,"success":false,"error":{"code":"FORBIDDEN","message":"Batch grant revoked"}}));
+                        }
+                        send(socket,json!({"type":1,"target":"CancelBatch","arguments":[id]})).await?;
+                    }else if last.elapsed()>=Duration::from_millis(400){
+                        *last=time::Instant::now();
+                        send(socket,json!({"type":1,"target":"RenewBatch","arguments":[id]})).await?;
+                    }
+                }
                 let mut cancel=std::collections::BTreeSet::new();
                 requests.retain(|id,key|{
                     if pending.get(id).is_none_or(|reply|reply.is_closed()){
@@ -424,6 +493,15 @@ async fn serve(
                     continue;
                 }
                 let id = job.command["commandId"].as_str().context("Missing command ID")?.to_owned();
+                #[cfg(feature="dev-execution")]
+                if job.command["commandType"]==crate::execution::COMMAND{
+                    let Some(check)=job.authorize.take() else{
+                        let denied=job.access_changed();
+                        let _=job.reply.send(denied);
+                        continue;
+                    };
+                    batches.insert(id.clone(),BatchWatch{check,last:time::Instant::now(),progress:job.progress.take()});
+                }
                 if let Some(key)=job.command["inputOwner"].as_str(){
                     requests.insert(id.clone(),key.to_owned());
                     if (job.command["captureExpiry"].is_u64() || matches!(job.command["commandType"].as_str(),Some("MouseDownCommand"|"KeyDownCommand"|"HoldExtendCommand"))) && let Some(authorize)=job.authorize.take(){

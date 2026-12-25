@@ -775,7 +775,15 @@ impl SharedHost {
                     .env("AGENTBRIDGE_PIN_GUI_PID", std::process::id().to_string());
             }
         }
-        if self.setup.is_some() {
+        command.env_remove("AGENTBRIDGE_PIN_ONLY");
+        let local_device = self.setup.as_ref().and_then(|host| host.pin_device.as_ref());
+        if let Some(id) = local_device {
+            command.env_remove("AGENTBRIDGE_SETUP_READ_ONLY")
+                .env_remove("AGENTBRIDGE_GEMINI_SCREENSHOT_URLS")
+                .env("AGENTBRIDGE_PIN_ONLY", "1")
+                .env("AGENTBRIDGE_PIN_DEVICE", id)
+                .env("AGENTBRIDGE_PIN_GUI_PID", std::process::id().to_string());
+        } else if self.setup.is_some() {
             command.env("AGENTBRIDGE_SETUP_READ_ONLY", "1");
         } else {
             command.env_remove("AGENTBRIDGE_SETUP_READ_ONLY");
@@ -793,7 +801,9 @@ impl SharedHost {
             )
             .env(
                 "SharedGateway__DeviceStorePath",
-                if self.setup.is_some() {
+                if local_device.is_some() {
+                    rust_data().join("setup/pin-only/devices.json")
+                } else if self.setup.is_some() {
                     rust_data().join("setup/devices.json")
                 } else {
                     crate::shared_store::default_path()

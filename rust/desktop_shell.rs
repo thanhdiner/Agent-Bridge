@@ -36,6 +36,7 @@ pub(super) enum Surface {
     StartMenu,
     Taskbar,
     StartSearch,
+    ExplorerFlyout,
 }
 
 impl Surface {
@@ -44,6 +45,7 @@ impl Surface {
             Self::StartMenu => "startMenu",
             Self::Taskbar => "taskbar",
             Self::StartSearch => "startSearch",
+            Self::ExplorerFlyout => "explorerFlyout",
         }
     }
 }
@@ -95,6 +97,7 @@ pub(super) fn host_windows(processes: &HashMap<u32, String>) -> Vec<HWND> {
 
 pub(super) fn surface(class: &str, process: u32) -> Option<Surface> {
     let kind = match class {
+        "XamlExplorerHostIslandWindow" => Surface::ExplorerFlyout,
         "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" => Surface::Taskbar,
         "Windows.UI.Core.CoreWindow" | "StartMenuExperienceHost" => Surface::StartMenu,
         _ => return None,
@@ -121,7 +124,8 @@ pub(super) fn surface(class: &str, process: u32) -> Option<Surface> {
     let system = String::from_utf16_lossy(&system[..len]).to_ascii_lowercase();
     let relative = image.strip_prefix(&system)?.strip_prefix('\\')?;
     match (kind, relative) {
-        (Surface::Taskbar, "explorer.exe")
+        (Surface::ExplorerFlyout, "explorer.exe")
+        | (Surface::Taskbar, "explorer.exe")
         | (
             Surface::StartMenu,
             "systemapps\\microsoft.windows.startmenuexperiencehost_cw5n1h2txyewy\\startmenuexperiencehost.exe",

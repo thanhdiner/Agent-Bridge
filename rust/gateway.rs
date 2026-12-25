@@ -337,7 +337,20 @@ fn lock_device(directory: &Path, key: &str) -> Result<File> {
         .context("A Windows Agent for this device is already running")
 }
 
-async fn session(
+#[cfg(all(test, feature = "dev-execution"))]
+thread_local! {
+    pub(crate) static WIRE:std::cell::Cell<[usize;4]>=const{std::cell::Cell::new([0;4])};
+}
+#[cfg(all(test, feature = "dev-execution"))]
+fn count(index: usize) {
+    WIRE.with(|c| {
+        let mut n = c.get();
+        n[index] += 1;
+        c.set(n)
+    });
+}
+
+pub(crate) async fn session(
     mut socket: Socket,
     agent: Arc<Agent>,
     external: Arc<external::Host>,
@@ -376,6 +389,13 @@ async fn session(
     let mut available = BTreeSet::new();
     let mut last_received = time::Instant::now();
     let mut jobs = JoinSet::<Value>::new();
+    #[cfg(feature = "dev-execution")]
+    let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel::<(String, usize)>(128);
+    #[cfg(feature = "dev-execution")]
+    let mut batches =
+        std::collections::HashMap::<String, tokio::sync::watch::Sender<time::Instant>>::new();
+    #[cfg(feature = "dev-execution")]
+    let renewed = || time::Instant::now() + Duration::from_millis(1500);
     // Dropping this table fences queued workers and releases all holds on
     // disconnect, shutdown or transport failure, before any reconnect.
     let mut inputs = std::collections::HashMap::<String, crate::desktop::holds::Session>::new();
@@ -390,12 +410,33 @@ async fn session(
     loop {
         while let Some(message) = frame(&mut buffer)? {
             match message["type"].as_u64() {
+                #[cfg(feature = "dev-execution")]
+                Some(1) if message["target"] == "CancelBatch" => {
+                    #[cfg(test)]
+                    count(2);
+                    if let Some(id) = message["arguments"][0].as_str() {
+                        batches.remove(id);
+                    }
+                }
+                #[cfg(feature = "dev-execution")]
+                Some(1) if message["target"] == "RenewBatch" => {
+                    #[cfg(test)]
+                    count(3);
+                    if let Some(sender) = message["arguments"][0]
+                        .as_str()
+                        .and_then(|k| batches.get(k))
+                    {
+                        sender.send_replace(renewed());
+                    }
+                }
                 Some(1) if message["target"] == "CancelInput" => {
                     if let Some(key) = message["arguments"][0].as_str() {
                         inputs.remove(key);
                     }
                 }
                 Some(1) if message["target"] == "ReceiveCommand" => {
+                    #[cfg(all(test, feature = "dev-execution"))]
+                    count(0);
                     let command = message["arguments"][0].clone();
                     if command["commandId"].as_str().is_none() {
                         continue;
@@ -428,6 +469,29 @@ async fn session(
                         let device = device.to_owned();
                         jobs.spawn(execute_sample(sample, device, command));
                     } else {
+                        #[cfg(feature = "dev-execution")]
+                        if command["commandType"] == crate::execution::COMMAND {
+                            let key = command["commandId"].as_str().unwrap().to_owned();
+                            ensure!(!batches.contains_key(&key), "Repeated active batch ID");
+                            let (tx, rx) = tokio::sync::watch::channel(renewed());
+                            let progress = command["progress"] == true;
+                            batches.insert(key.clone(), tx);
+                            let job = crate::execution::remote(
+                                agent.clone(),
+                                command,
+                                sample.is_some(),
+                                rx,
+                            );
+                            if progress {
+                                jobs.spawn(
+                                    crate::execution::PROGRESS
+                                        .scope((key, progress_tx.clone()), job),
+                                );
+                            } else {
+                                jobs.spawn(job);
+                            }
+                            continue;
+                        }
                         if command["commandType"] == SHARED_COMMAND {
                             if command["toolName"]
                                 .as_str()
@@ -471,8 +535,19 @@ async fn session(
                 message?;
                 last_received = time::Instant::now();
             }
+            Some((id,n)) = async {
+                #[cfg(feature="dev-execution")]
+                {progress_rx.recv().await}
+                #[cfg(not(feature="dev-execution"))]
+                {std::future::pending::<Option<(String,usize)>>().await}
+            }, if cfg!(feature="dev-execution")=>{
+                send(&mut socket,&json!({"type":1,"target":"BatchProgress","arguments":[id,n]})).await?;
+            }
             Some(job) = jobs.join_next() => {
-                send_result(&mut socket, job.context("Agent task stopped")?).await?;
+                let result=job.context("Agent task stopped")?;
+                #[cfg(feature="dev-execution")]
+                if let Some(id)=result["commandId"].as_str(){ batches.remove(id); }
+                send_result(&mut socket,result).await?;
             }
             _ = check_access.tick(), if sample.is_some() => {
                 let allowed = full();
@@ -481,6 +556,8 @@ async fn session(
                     if allowed {
                         refresh.reset_immediately();
                     } else {
+                        #[cfg(feature="dev-execution")]
+                        batches.clear();
                         inputs.clear();
                         discovery.shutdown().await;
                         available.clear();
@@ -640,6 +717,8 @@ fn failure(id: Value, error: ToolError) -> Value {
 }
 
 async fn send_result(socket: &mut Socket, result: Value) -> Result<()> {
+    #[cfg(all(test, feature = "dev-execution"))]
+    count(1);
     let id = result["commandId"].clone();
     let mut body = json!({"type":1,"target":"SubmitResult","arguments":[result]});
     if body.to_string().len() >= MAX_MESSAGE {

@@ -16,6 +16,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::{control_center as data, shared_auth, shared_profile};
 
+#[path = "setup_pin.rs"]
+pub(crate) mod local_pin;
+pub(crate) use local_pin::{LOCAL_OWNER, approved_redirect, google_redirect};
 #[path = "setup_provider.rs"]
 mod provider;
 #[path = "setup_tunnel.rs"]
@@ -75,6 +78,8 @@ pub struct HostSettings {
     pub public_origin: String,
     pub issuer: String,
     pub ngrok: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_device: Option<String>,
     encrypted_token: String,
 }
 
@@ -132,9 +137,7 @@ fn decrypt_authtoken(encrypted: &str) -> Result<Zeroizing<String>> {
 }
 
 pub fn load_host() -> Result<Option<HostSettings>> {
-    data::optional_file(&file("host.json"))?
-        .map(|contents| serde_json::from_slice(&contents).context("Read saved self-host setup"))
-        .transpose()
+    local_pin::host_at(&data::rust_data())
 }
 
 fn save_json(path: &Path, value: &impl Serialize) -> Result<()> {
@@ -382,6 +385,7 @@ async fn save_host(draft: Draft, token: Zeroizing<String>) -> Result<HostSetting
     let issuer = auth0_issuer(&draft.issuer)?;
     let ngrok = validate_ngrok(&draft.ngrok)?;
     let old = load_host()?;
+    ensure!(old.as_ref().is_none_or(|h| h.pin_device.is_none()), "PIN host already exists");
     // A wizard-managed store never takes over an existing installation.
     ensure!(
         !data::rust_data().join("shared-host.json").exists(),
@@ -425,6 +429,7 @@ async fn save_host(draft: Draft, token: Zeroizing<String>) -> Result<HostSetting
         None
     };
     let host = HostSettings {
+        pin_device: None,
         public_origin: public.to_string(),
         issuer: issuer.to_string(),
         ngrok,
@@ -483,7 +488,10 @@ async fn public_ready(host: &HostSettings) -> Result<()> {
         health["status"] == "ok" && health["mode"] == "shared" && health["runtime"] == "rust",
         "Incorrect public Gateway health response."
     );
-    let metadata_path = ".well-known/oauth-protected-resource/mcp";
+    let pin = host.pin_device.is_some();
+    let endpoint = if pin { "pin/mcp" } else { "mcp" };
+    let metadata_path = if pin { ".well-known/oauth-protected-resource/pin/mcp" }
+                        else { ".well-known/oauth-protected-resource/mcp" };
     let metadata_url = base.join(metadata_path)?;
     let metadata: Value = request(metadata_path)?
         .send()
@@ -491,13 +499,25 @@ async fn public_ready(host: &HostSettings) -> Result<()> {
         .error_for_status()?
         .json()
         .await?;
+    if pin {
+        let discovery: Value = request(".well-known/oauth-authorization-server")?
+            .send().await?.error_for_status()?.json().await?;
+        let issuer = base.origin().ascii_serialization();
+        ensure!(metadata["resource"] == base.join(endpoint)?.as_str()
+            && metadata["authorization_servers"] == serde_json::json!([issuer])
+            && discovery["issuer"] == issuer
+            && discovery["code_challenge_methods_supported"] == serde_json::json!(["S256"])
+            && discovery["token_endpoint"] == base.join("pin/token")?.as_str(),
+            "PIN OAuth discovery mismatch");
+    } else {
     ensure!(
         metadata["resource"] == base.join("mcp")?.as_str()
             && metadata["authorization_servers"] == serde_json::json!([host.issuer])
             && metadata["scopes_supported"] == serde_json::json!(FULL_SCOPES),
         "OAuth metadata chưa khớp. Khởi động lại AgentBridge nếu đang chạy bản cũ."
     );
-    let response = request("mcp")?
+    }
+    let response = request(endpoint)?
         .header("accept", "application/json, text/event-stream")
         .send()
         .await?;
@@ -508,7 +528,7 @@ async fn public_ready(host: &HostSettings) -> Result<()> {
                 .get("www-authenticate")
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|value| oauth_challenge_matches(value, &metadata_url)),
-        "Endpoint /mcp phải trả 401 và WWW-Authenticate trỏ đúng đến metadata OAuth."
+        "Endpoint MCP phải trả 401 và WWW-Authenticate trỏ đúng đến metadata OAuth."
     );
     use tokio_tungstenite::tungstenite::Error;
     let mut websocket = base.join("hubs/agent?deviceId=setup-probe")?;
@@ -593,7 +613,7 @@ async fn device_status(host: &HostSettings) -> Result<SetupStatus> {
     };
     let base = host.origin()?;
     ensure!(
-        profile.setup_workspace.is_some() && profile.matches(&base),
+        (profile.setup_workspace.is_some() || host.pin_device.as_ref() == Some(&profile.device_id)) && profile.matches(&base),
         "This pairing is not owned by this setup."
     );
     let online = profile
@@ -602,6 +622,7 @@ async fn device_status(host: &HostSettings) -> Result<SetupStatus> {
     if !online {
         return Ok(SetupStatus::Paired);
     }
+    if host.pin_device.is_some() { return Ok(SetupStatus::PinOnline) }
     if full_access_device(&access_path()).as_deref() == Some(&profile.device_id) {
         return Ok(SetupStatus::FullAccess);
     }
@@ -613,6 +634,7 @@ async fn device_status(host: &HostSettings) -> Result<SetupStatus> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SetupStatus {
+    PinOnline,
     PublicReady,
     Paired,
     Online,
@@ -677,6 +699,7 @@ mod tests {
         let token = "fixture-not-a-real-token";
         let encrypted = STANDARD.encode(&*shared_profile::dpapi(token.as_bytes().to_vec(), true)?);
         let host = HostSettings {
+        pin_device: None,
             public_origin: "https://public.test/".into(),
             issuer: "https://issuer.test/".into(),
             ngrok: PathBuf::new(),

@@ -308,6 +308,8 @@ impl Pages {
                 crate::compat::validate_url(endpoint).is_ok_and(|base| profile.matches(&base))
             });
         if paired {
+            let desktop = desktop || crate::setup::load_host().ok().flatten().is_some_and(|h|
+                h.pin_device.is_some() && h.origin().ok() == crate::compat::validate_url(endpoint).ok());
             if let Err(error) = self
                 .rust_worker
                 .start_rust(endpoint, &self.config_path, desktop)
@@ -393,7 +395,7 @@ impl Pages {
         }
         if page == Page::Settings {
             self.load_connection_settings();
-            if !cfg!(debug_assertions) {
+            if !cfg!(debug_assertions) || backend::rust_data().join("setup/pin-only").exists() {
                 self.conn_saved_domain = endpoint.trim_end_matches('/').to_owned();
                 set_text(self.fields[0], &self.conn_saved_domain);
                 set_text(self.fields[1], "5230");
@@ -407,6 +409,9 @@ impl Pages {
                         .unwrap_or(""),
                 );
                 set_text(self.fields[3], "");
+            }
+            if let Ok(Some(host)) = crate::setup::load_host() {
+                set_text(self.fields[2], &host.issuer);
             }
             self.refresh_pin(false);
         }
@@ -1224,7 +1229,7 @@ impl Pages {
 
     fn settings_action(&mut self, index: usize) -> Result<()> {
         ensure!(
-            cfg!(debug_assertions) || !matches!(index, 5 | 7),
+            (cfg!(debug_assertions) && !backend::rust_data().join("setup/pin-only").exists()) || !matches!(index, 5 | 7),
             "Only available in Debug"
         );
         match index {
@@ -1318,7 +1323,10 @@ impl Pages {
                 );
             }
             7 => {
-                set_text(self.fields[0], "https://your-domain.ngrok-free.dev");
+                set_text(
+                    self.fields[0],
+                    "https://your-domain.ngrok-free.dev",
+                );
                 set_text(self.fields[1], "5230");
                 set_text(self.fields[2], "https://your-tenant.us.auth0.com/");
                 set_text(self.fields[3], "");
@@ -1411,9 +1419,13 @@ impl Pages {
 5. Quay lại tab Cấu hình này → bấm 'Lấy / Copy PIN' → dán vào trình duyệt → bấm Cho phép (không gửi PIN vào chat; mã tự ẩn/xóa khi dùng hoặc hết hạn).\r\n\
 6. Kiểm tra kết nối: bấm 'Kiểm tra' bên dưới (local /healthz & remote discovery) và gọi thử device_list trong ChatGPT."
         );
+        let local_pin = backend::rust_data().join("setup/pin-only/host.json").is_file();
+        let info = if local_pin { info.replace(&format!("MCP: {synced_domain}/mcp  ·  "), "") } else { info };
         set_text(self.info, &info);
         set_text(self.drives_info, &pin_line);
-        let guide = if cfg!(debug_assertions) {
+        let guide = if local_pin {
+            format!("OAuth/PIN độc lập\r\nChatGPT, Gemini và Antigravity dùng {synced_domain}/pin/mcp (OAuth, PKCE S256).\r\nDuyệt redirect riêng trong Thiết lập self-host. Đối chiếu mã yêu cầu và tên ứng dụng trước khi lấy PIN. Chỉ nhập PIN tại đúng tên miền. PIN dùng một lần trong 120 giây. Thu hồi phiên để ngắt quyền.")
+        } else if cfg!(debug_assertions) {
             guide
         } else {
             format!(
@@ -1433,9 +1445,9 @@ impl Pages {
             let _ = EnableWindow(self.buttons[2], self.pin_online && pending);
             let _ = EnableWindow(self.buttons[3], self.pin_online);
             let _ = EnableWindow(self.buttons[4], true);
-            let _ = EnableWindow(self.buttons[5], cfg!(debug_assertions));
+            let _ = EnableWindow(self.buttons[5], cfg!(debug_assertions) && !local_pin);
             let _ = EnableWindow(self.buttons[6], true);
-            let _ = EnableWindow(self.buttons[7], cfg!(debug_assertions));
+            let _ = EnableWindow(self.buttons[7], cfg!(debug_assertions) && !local_pin);
             let _ = EnableWindow(self.buttons[8], true);
             let _ = EnableWindow(self.buttons[9], true);
         }

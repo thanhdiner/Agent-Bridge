@@ -5,6 +5,8 @@ mod compat;
 mod control_center;
 mod desktop;
 mod dev_sessions;
+#[cfg(feature = "dev-execution")]
+mod execution;
 mod external;
 mod files;
 mod gateway;
@@ -206,9 +208,8 @@ async fn run() -> Result<()> {
         let managed_host = if mode == "gui"
             && config_path.is_none()
             && gateway_url.is_none()
-            && !config.gateway.has_configured_url()
         {
-            setup::load_host()?
+            setup::load_host()?.filter(|h| h.pin_device.is_some() || !config.gateway.has_configured_url())
         } else {
             None
         };

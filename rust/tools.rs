@@ -135,6 +135,61 @@ impl Tool {
                 }}),
                 _ => unreachable!("static property type"),
             };
+            // Advertise only limits enforced by the corresponding native handler.
+            let bounds = match (self.name, name) {
+                ("ui_tree", "maxNodes") => Some((1, 1500, 500)),
+                ("ui_tree", "maxDepth") => Some((0, 16, 6)),
+                ("ui_find", "maxDepth") => Some((0, 16, 8)),
+                ("ui_find", "maxResults") => Some((1, 200, 50)),
+                ("window_list", "maxWindows") => Some((1, 1000, 100)),
+                ("screen_drag" | "window_drag", "durationMs") => Some((0, 10000, 300)),
+                ("screen_drag" | "window_drag", "steps") => Some((1, 240, 20)),
+                ("screen_click" | "window_click", "clickCount") => Some((1, 3, 1)),
+                (
+                    "powershell_exec" | "powershell_exec_visible" | "powershell_start",
+                    "timeoutSeconds",
+                ) => Some((1, 900, 120)),
+                (
+                    "powershell_exec" | "powershell_exec_visible" | "powershell_start",
+                    "maxOutputBytes",
+                ) => Some((1024, 4194304, 1048576)),
+                ("powershell_status", "maxOutputBytes") => Some((1, 262144, 65536)),
+                ("fs_list" | "fs_tree" | "fs_copy", "maxEntries") => Some((1, 5000, 1000)),
+                ("fs_search", "maxDepth") => Some((1, 16, 4)),
+                ("fs_search_context", "maxDepth") => Some((1, 10, 4)),
+                ("fs_search_context", "maxResults") => Some((1, 500, 100)),
+                ("fs_search", "maxResults") => Some((1, 1000, 100)),
+                ("clipboard_read", "maxCharacters") => Some((1, 16384, 2048)),
+                ("process_wait" | "window_wait" | "ui_wait", "timeoutMs") => {
+                    Some((1, 300000, 10000))
+                }
+                ("process_wait" | "window_wait" | "ui_wait", "pollIntervalMs") => {
+                    Some((25, 5000, 200))
+                }
+                _ => None,
+            };
+            let mut property = property;
+            if let Some((min, max, default)) = bounds {
+                property["minimum"] = json!(min);
+                property["maximum"] = json!(max);
+                property["default"] = json!(default);
+            }
+            match (self.name, name) {
+                ("screen_scroll" | "ui_scroll", "direction") => {
+                    property["enum"] = json!(["up", "down", "left", "right"])
+                }
+                ("powershell_exec_visible", "elevated") => property["enum"] = json!([false]),
+                ("mouse_move" | "window_resize", "expectedProcessId") => {
+                    property["minimum"] = json!(1)
+                }
+                ("fs_write", "createIfMissing")
+                | ("fs_copy" | "fs_move", "overwrite")
+                | ("clipboard_read", "includeText") => property["default"] = json!(false),
+                ("ui_find" | "ui_click" | "ui_set_value", "name") => {
+                    property["description"] = json!("Exact, case-insensitive")
+                }
+                _ => {}
+            }
             properties.insert(name.to_owned(), property);
             if !property_type.ends_with('?') {
                 required.push(name);
@@ -142,8 +197,8 @@ impl Tool {
         }
         if desktop::feedback::supported(self.command) {
             properties.insert("autoScreenshot".into(), json!({
-                "type":"string","enum":["off","window","adaptive","sheet"],"default":"off",
-                "description":"Omit for device settings. Auto may return the entire virtual desktop (all monitors) when authorized. Manual sends no image. Realtime Cache is window-only. Use off for sensitive input. window returns one foreground image, adaptive compares before/after, sheet returns 6 window frames."
+                "type":"string","enum":["off","window","adaptive","sheet"],
+                "description":"Omit=device policy (Auto may capture all authorized monitors). off for secrets. window=1, adaptive=compare, sheet=6."
             }));
         }
         match json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
@@ -198,6 +253,19 @@ impl Tool {
         Ok(())
     }
 
+    // Alias-only fields must be injected after rejecting unknown client input.
+    pub(crate) fn apply_alias(&self, args: &mut Map<String, Value>) {
+        match self.name {
+            "screen_double_click" => {
+                args.insert("clickCount".into(), json!(2));
+            }
+            "screen_right_click" => {
+                args.insert("button".into(), json!("right"));
+            }
+            _ => {}
+        }
+    }
+
     pub fn hold(&self) -> bool {
         matches!(
             self.name,
@@ -238,641 +306,671 @@ pub static TOOLS: &[Tool] = &[
         "chrome_targets_list",
         "ChromeTargetsListCommand",
         DevRead,
-        "List approved local Chrome DevTools targets, including extension workers and iframe targets.",
+        "List approved local CDP targets, including extension workers and frames. Default 100, max 300.",
         "urlContains:s? maxResults:i?"
     ),
     tool!(
         "chrome_target_snapshot",
         "ChromeTargetSnapshotCommand",
         DevRead,
-        "Read Chrome frames and a bounded accessibility tree for a DevTools target.",
+        "Inspect CDP frames and accessibility nodes (250 by default, max 1000).",
         "targetId:s frameId:s? maxNodes:i?"
     ),
     tool!(
         "chrome_target_evaluate",
         "ChromeTargetEvaluateCommand",
         DevWrite,
-        "Evaluate a JavaScript function in a selected local Chrome target or frame.",
+        "Run JS in a local CDP target/frame. Can change page state.",
         "targetId:s function:s frameId:s?"
     ),
     tool!(
         "browser_extension_inspect",
         "BrowserExtensionInspectCommand",
         DevRead,
-        "Inspect the selected Chrome context's extension metadata, console, and network records.",
+        "Read Chrome extension metadata, console and network. Storage may be sensitive.",
         "pageId:i? serviceWorkerId:s? maxConsoleMessages:i? maxNetworkRequests:i? includeStorage:b?"
     ),
     tool!(
         "dom_event_trace",
         "DomEventTraceCommand",
         DevWrite,
-        "Trace DOM mutations, listener registrations, timers and animation frame requests, then restore the browser APIs.",
+        "Trace DOM changes, listeners and timers temporarily. Restores browser APIs.",
         "pageId:i? durationMs:i? maxSamples:i? collectConsole:b?"
     ),
     tool!(
         "extension_dev_workflow",
         "ExtensionDevWorkflowCommand",
         DevWrite,
-        "Build a browser extension from a writable workspace and optionally reload its selected context and capture diagnostics.",
+        "Build from a writable extension project. Optional selected reload and diagnostics.",
         "path:s packageScript:s? reloadSelectedExtension:b? testUrl:s? collectConsole:b? collectNetwork:b? timeoutSeconds:i?"
     ),
     tool!(
         "project_verify",
         "ProjectVerifyCommand",
         DevWrite,
-        "Run the selected build, test, lint, or typecheck steps in a writable project workspace. Ask the user for confirmation before executing project code.",
+        "Run build/test/lint/typecheck in a writable project. Ask the user first.",
         "path:s projectType:s? steps:strings? configuration:s? timeoutSeconds:i? maxOutputBytes:i?"
     ),
     tool!(
         "process_tree_supervisor",
         "ProcessTreeSupervisorCommand",
         DevWrite,
-        "Inspect related Windows processes and listening ports for a workspace, or terminate a PID guarded by process name.",
+        "List workspace processes/ports or terminate by PID and expected name.",
         "action:s? path:s? rootPath:s? nameContains:s? includePorts:b? maxResults:i? processId:i? expectedProcessName:s? entireProcessTree:b? timeoutMs:i?"
     ),
     tool!(
         "dev_session_run",
         "DevSessionRunCommand",
         DevWrite,
-        "Initialize, start, monitor, or stop a workspace dev-session profile. Ask the user before executing project commands.",
+        "Manage workspace profiles and sessions. Ask the user before running project commands.",
         "action:s path:s? configRelativePath:s? profileName:s? sessionId:s? stdoutOffset:i? stderrOffset:i? maxOutputBytes:i? timeoutSeconds:i?"
     ),
     tool!(
         "visual_regression_compare",
         "VisualRegressionCompareCommand",
         DevWrite,
-        "Capture a Chrome page baseline or compare it to a new screenshot and save a PNG diff in the project.",
+        "Save a Chrome baseline or compare and write a PNG diff.",
         "path:s action:s name:s pageId:i? fullPage:b? channelThreshold:i?"
     ),
     tool!(
         "app_resolve",
         "AppResolveCommand",
         DesktopRead,
-        "Find an installed Windows application by short name or configured alias.",
+        "Resolve an installed app name or alias without opening it.",
         "appId:s refresh:b?"
     ),
     tool!(
         "app_open",
         "AppOpenCommand",
         DesktopWrite,
-        "Open an installed Windows application or focus its existing window.",
+        "Open an installed app or focus its existing window.",
         "appId:s arguments:strings? refresh:b? focusIfRunning:b? waitForWindow:b? windowTitleContains:s? timeoutMs:i? pollIntervalMs:i?"
     ),
     tool!(
         "app_launch",
         "AppLaunchCommand",
         DesktopWrite,
-        "Launch a GUI executable in a workspace or from the Windows application allowlist.",
+        "Launch a GUI executable from a workspace or Windows allowlist.",
         "executable:s arguments:strings? workingDirectory:s? waitForWindow:b? windowTitleContains:s? timeoutMs:i? pollIntervalMs:i?"
     ),
     tool!(
         "app_close",
         "AppCloseCommand",
         DesktopWrite,
-        "Gracefully close a selected Windows application. Force termination requires an explicit argument.",
+        "Request graceful app exit. Force requires explicit opt-in.",
         "processId:i? processName:s? allMatches:b? force:b? entireProcessTree:b? timeoutMs:i?"
     ),
     tool!(
         "process_kill",
         "ProcessKillCommand",
         DesktopWrite,
-        "Terminate a selected process in the interactive session. Ask the user for confirmation before executing.",
+        "Terminate an interactive process by PID. Ask the user first.",
         "processId:i expectedProcessName:s? entireProcessTree:b? timeoutMs:i?"
     ),
     tool!(
         "workspace_list",
         "WorkspaceListCommand",
         Read,
-        "List Windows workspaces and the fixed drive roots available to a paired Shared agent.",
+        "List configured roots and paired fixed drives.",
         ""
     ),
     tool!(
         "workspace_resolve",
         "WorkspaceResolveCommand",
         Read,
-        "Resolve a path within a configured workspace or an available fixed-drive alias such as drive-d.",
+        "Resolve a relative path under a workspace or drive alias.",
         "workspace:s relativePath:s? requireWritable:b?"
     ),
     tool!(
         "git_status",
         "GitStatusCommand",
         Read,
-        "Read working tree changes and branch tracking information for an authorized Git repository.",
+        "Inspect authorized working tree and tracking state.",
         "path:s includeUntracked:b? maxEntries:i?"
     ),
     tool!(
         "git_diff",
         "GitDiffCommand",
         Read,
-        "Read a bounded staged or unstaged Git patch for authorized files. Literal repository-relative path specs can narrow the patch.",
+        "Unstaged or staged diff. Use literal repo-relative pathSpecs.",
         "path:s staged:b? includeUntracked:b? pathSpecs:strings? contextLines:i? maxBytes:i?"
     ),
     tool!(
         "git_log",
         "GitLogCommand",
         Read,
-        "Read bounded Git history with optional author, date, and literal repository-relative path filters.",
+        "Filter commits by date, author or literal repo path. Default 20, max 100.",
         "path:s maxCount:i? skip:i? pathSpec:s? author:s? since:s? until:s? includeStats:b?"
     ),
     tool!(
         "git_show",
         "GitShowCommand",
         Read,
-        "Read a commit's metadata, statistics, and a bounded patch for authorized files.",
+        "Read one commit, optionally stats and patch.",
         "path:s revision:s pathSpecs:strings? includePatch:b? includeStats:b? contextLines:i? maxBytes:i?"
     ),
     tool!(
         "git_restore_file",
         "GitRestoreFileCommand",
         Write,
-        "Restore one regular file from HEAD with an optional SHA-256 guard. Ask the user for confirmation before executing.",
+        "Restore one file from HEAD. Optional SHA-256 guard. Ask the user first.",
         "path:s pathSpec:s expectedSha256:s?"
     ),
     tool!(
         "git_refresh_index",
         "GitRefreshIndexCommand",
         Write,
-        "Refresh Git stat information for one tracked file whose content matches the index.",
+        "Refresh stat data for one unchanged tracked file.",
         "path:s pathSpec:s"
     ),
     tool!(
         "git_push",
         "GitPushCommand",
         Write,
-        "Publish a local branch to its configured Git remote. Ask the user to confirm before publishing.",
+        "Push a local branch to its configured remote. Ask the user first.",
         "path:s remote:s? branch:s? setUpstream:b? timeoutSeconds:i? maxOutputBytes:i?"
     ),
     tool!(
         "repo_task_checkpoint",
         "RepoTaskCheckpointCommand",
         DevWrite,
-        "Save, read, list, or clear repository checkpoints with Git branch and changed-file metadata.",
+        "Save/read/list/clear Git task checkpoints.",
         "path:s action:s? note:s? testSummary:s? debounceSeconds:i? maxEntries:i? listCount:i?"
     ),
     tool!(
         "powershell_exec",
         "PowerShellExecuteCommand",
         DevWrite,
-        "Run a bounded PowerShell 7 script from an allowed directory. On a paired Shared device, use an absolute directory on a fixed drive. Commands have the Windows user's permissions. Ask the user for confirmation before executing.",
+        "Ask the user first. Run PS7 synchronously as Windows user. Writable cwd, absolute fixed-drive path on Shared.",
         "workingDirectory:s script:s timeoutSeconds:i? maxOutputBytes:i?"
     ),
     tool!(
         "powershell_exec_visible",
         "PowerShellExecuteVisibleCommand",
         DevWrite,
-        "Run PowerShell 7 in a visible Windows console and capture its transcript. Ask the user for confirmation before executing.",
+        "Ask the user first. Visible PS7 console with transcript. Writable cwd, signed-in user only. No elevation.",
         "workingDirectory:s script:s elevated:b? timeoutSeconds:i? maxOutputBytes:i?"
     ),
     tool!(
         "powershell_start",
         "PowerShellStartCommand",
         DevWrite,
-        "Start a PowerShell 7 script in a writable workspace for polling or cancellation. Ask the user for confirmation before executing.",
+        "Ask the user first. Start background PS7 as Windows user in writable cwd. Save sessionId for status/cancel.",
         "workingDirectory:s script:s timeoutSeconds:i? maxOutputBytes:i?"
     ),
     tool!(
         "powershell_status",
         "PowerShellStatusCommand",
         DevRead,
-        "Read a PowerShell session state and its output from the supplied byte offsets.",
+        "Poll a started job. Reuse output offsets to avoid duplicate bytes.",
         "sessionId:s stdoutOffset:i? stderrOffset:i? maxOutputBytes:i?"
     ),
     tool!(
         "powershell_cancel",
         "PowerShellCancelCommand",
         DevWrite,
-        "Cancel a PowerShell session on this device and return its final state.",
+        "Cancel one started job and return final state.",
         "sessionId:s"
     ),
     tool!(
         "fs_read",
         "ReadFileCommand",
         Read,
-        "Read UTF-8 text and its SHA-256.",
+        "Read one UTF-8 file with SHA-256 for edits.",
         "path:s"
     ),
     tool!(
         "fs_read_range",
         "ReadRangeCommand",
         Read,
-        "Read a range of UTF-8 text lines starting at one.",
+        "Read UTF-8 lines, 1-based. Default 200, max 2000.",
         "path:s startLine:i? lineCount:i?"
     ),
     tool!(
         "fs_batch_read",
         "BatchReadCommand",
         Read,
-        "Read up to 20 UTF-8 files with per-file status and a shared response byte budget.",
+        "Read up to 20 UTF-8 files with per-file status. Default 256 KiB each, 2 MiB total.",
         "paths:batchReads maxBytesPerFile:i? maxTotalBytes:i?"
     ),
     tool!(
         "fs_stat",
         "StatCommand",
         Read,
-        "Get file or directory metadata and the SHA-256 of bounded files.",
+        "Check one path, metadata and bounded file hash. No content.",
         "path:s"
     ),
     tool!(
         "fs_batch_stat",
         "BatchStatCommand",
         Read,
-        "Get metadata for up to 100 filesystem paths in input order.",
+        "Check up to 100 paths in one call.",
         "paths:batchStats"
     ),
     tool!(
         "fs_list",
         "ListDirectoryCommand",
         Read,
-        "List the immediate contents of a directory. On a paired Shared device, use an absolute path on an available fixed drive, such as D:\\ or D:\\Projects.",
+        "List direct children. Shared needs an absolute fixed-drive path.",
         "path:s maxEntries:i?"
     ),
     tool!(
         "fs_tree",
         "TreeCommand",
         Read,
-        "List a bounded directory tree.",
+        "List nested entries. Default depth 4, max 16.",
         "path:s maxDepth:i? maxEntries:i? includeHidden:b?"
     ),
     tool!(
         "fs_search",
         "SearchFilesCommand",
         Read,
-        "Search for a literal substring in file names or UTF-8 file contents.",
+        "Literal filename or UTF-8 content search. Use fs_search_context for matching lines.",
         "path:s query:s maxDepth:i? maxResults:i?"
     ),
     tool!(
         "fs_search_context",
         "SearchContextCommand",
         Read,
-        "Find matching UTF-8 lines by literal text or regex, with context, globs, and file SHA-256.",
+        "Return matching lines, context and hashes. Default literal, case-insensitive, 2 lines each side.",
         "path:s query:s useRegex:b? caseSensitive:b? includeGlobs:strings? excludeGlobs:strings? contextBefore:i? contextAfter:i? maxResults:i? maxDepth:i?"
     ),
     tool!(
         "fs_write",
         "WriteFileCommand",
         Write,
-        "Create UTF-8 text or replace it using the SHA-256 returned by fs_read.",
+        "Replace UTF-8 using expectedSha256. New file requires createIfMissing=true.",
         "path:s content:s expectedSha256:s? createIfMissing:b?"
     ),
     tool!(
         "fs_patch",
         "PatchFileCommand",
         Write,
-        "Apply exact text replacements using the SHA-256 returned by fs_read.",
+        "Apply exact replacements using the current SHA-256. Prefer for small edits.",
         "path:s expectedSha256:s edits:edits"
     ),
     tool!(
         "fs_batch_patch",
         "MultiFilePatchCommand",
         Write,
-        "Patch up to 20 UTF-8 files with exact replacements and individual SHA-256 guards.",
+        "Patch up to 20 files with hashes. Per-item results, no rollback.",
         "items:batchPatches"
     ),
     tool!(
         "fs_mkdir",
         "CreateDirectoryCommand",
         Write,
-        "Create a directory at an allowed writable path.",
+        "Create directory. Set recursive for missing parents.",
         "path:s recursive:b?"
     ),
     tool!(
         "fs_delete",
         "DeleteCommand",
         Write,
-        "Delete one file in a writable workspace, optionally guarded by SHA-256. Ask the user for confirmation before executing.",
+        "Ask the user first. Delete one file. Supply expectedSha256 to guard contents.",
         "path:s expectedSha256:s? missingOk:b?"
     ),
     tool!(
         "fs_rmdir",
         "RemoveDirectoryCommand",
         Write,
-        "Remove one empty directory at an allowed writable path. Ask the user for confirmation before executing.",
+        "Ask the user first. Remove one empty directory.",
         "path:s missingOk:b?"
     ),
     tool!(
         "fs_copy",
         "CopyCommand",
         Write,
-        "Copy a file or a bounded directory tree to a writable workspace. Ask the user for confirmation before executing.",
+        "Ask the user first. Copy file or bounded tree. Directory requires recursive and no overwrite.",
         "path:s destination:s overwrite:b? expectedSourceSha256:s? recursive:b? maxEntries:i? maxTotalBytes:i?"
     ),
     tool!(
         "fs_move",
         "MoveCommand",
         Write,
-        "Move or rename a workspace file or directory, with an optional source SHA-256 guard. Ask the user for confirmation before executing.",
+        "Ask the user first. Move/rename file or directory. Optional source hash.",
         "path:s destination:s overwrite:b? expectedSha256:s?"
     ),
     tool!(
         "window_list",
         "WindowListCommand",
         DesktopRead,
-        "List Windows desktop windows and their handles.",
+        "Get HWND, PID, physical bounds and foreground state before targeting.",
         "includeInvisible:b? includeUntitled:b? maxWindows:i?"
     ),
     tool!(
         "window_focus",
         "WindowFocusCommand",
         DesktopWrite,
-        "Bring a window to the foreground.",
+        "Activate HWND before guarded screen input.",
         "windowHandle:s"
     ),
     tool!(
         "window_move",
         "WindowMoveCommand",
         DesktopWrite,
-        "Move and resize a window in physical screen pixels.",
+        "Move/resize HWND in screen pixels. Prefer window_resize for PID guard.",
         "windowHandle:s x:i y:i width:i height:i restoreIfNeeded:b?"
+    ),
+    tool!(
+        "window_resize",
+        "WindowMoveCommand",
+        DesktopWrite,
+        "Move/resize by HWND + PID in screen pixels. Restores by default, verifies bounds.",
+        "windowHandle:s expectedProcessId:i x:i y:i width:i height:i restoreIfNeeded:b?"
     ),
     tool!(
         "window_close",
         "WindowCloseCommand",
         DesktopWrite,
-        "Request a graceful close for a window.",
+        "Request graceful window close.",
         "windowHandle:s"
     ),
     tool!(
         "screen_screenshot",
         "ScreenScreenshotCommand",
         DesktopRead,
-        "Capture the virtual desktop, a monitor, or a region as PNG.",
+        "PNG of all monitors unless monitor or region specified. Max 4096 per side.",
         "monitorIndex:i? x:i? y:i? width:i? height:i? maxWidth:i? maxHeight:i?"
     ),
     tool!(
         "window_screenshot",
         "WindowScreenshotCommand",
         DesktopRead,
-        "Capture the visible screen rectangle of a window as PNG.",
+        "Visible window rectangle as PNG, including occlusion. Default max 1920x1080.",
         "windowHandle:s maxWidth:i? maxHeight:i?"
     ),
     tool!(
         "screen_click",
         "ScreenClickCommand",
         DesktopWrite,
-        "Click physical screen coordinates inside the expected foreground window. For a separate Windows Start Menu, Start Search or taskbar target from window_list, also supply its expectedHitWindowHandle and expectedProcessId.",
+        "Physical screen px, foreground HWND. Separate Shell target needs hit HWND + PID, single click, capture off.",
         "expectedForegroundWindowHandle:s x:i y:i monitorIndex:i? button:s? clickCount:i? expectedProcessId:i? expectedWindowTitle:s? expectedHitWindowHandle:s?"
     ),
     tool!(
         "screen_double_click",
         "ScreenClickCommand",
         DesktopWrite,
-        "Double-click physical screen coordinates inside the specified foreground window.",
+        "Double left click at physical screen px in foreground HWND.",
         "expectedForegroundWindowHandle:s x:i y:i monitorIndex:i? expectedProcessId:i? expectedWindowTitle:s?"
     ),
     tool!(
         "screen_right_click",
         "ScreenClickCommand",
         DesktopWrite,
-        "Right-click physical screen coordinates inside the specified foreground window.",
+        "Right click at physical screen px in foreground HWND.",
         "expectedForegroundWindowHandle:s x:i y:i monitorIndex:i? expectedProcessId:i? expectedWindowTitle:s?"
     ),
     tool!(
         "window_click",
         "WindowClickCommand",
         DesktopWrite,
-        "Click a window-relative point after verifying the foreground and the hit target.",
+        "Click window-relative px after focus and hit checks.",
         "windowHandle:s x:i y:i button:s? clickCount:i? expectedProcessId:i? expectedWindowTitle:s?"
+    ),
+    tool!(
+        "mouse_move",
+        "ScreenMouseMoveCommand",
+        DesktopWrite,
+        "Hover at screen px, no click. Requires foreground HWND + PID, target hit and no held buttons.",
+        "expectedForegroundWindowHandle:s expectedProcessId:i x:i y:i monitorIndex:i? expectedWindowTitle:s?"
     ),
     tool!(
         "screen_scroll",
         "ScreenScrollCommand",
         DesktopWrite,
-        "Send vertical or horizontal scroll input at a guarded physical screen point.",
+        "Scroll at guarded screen px. Default 3 notches, max 20.",
         "expectedForegroundWindowHandle:s x:i y:i direction:s notches:i? monitorIndex:i? expectedProcessId:i? expectedWindowTitle:s?"
     ),
     tool!(
         "mouse_down",
         "MouseDownCommand",
         DesktopWrite,
-        "Hold a mouse button at a guarded screen point. Return inputSession for subsequent Shared calls. Default 10000 ms, maximum 60000.",
+        "Hold button at guarded screen px. Default left. Keep Shared inputSession.",
         "expectedForegroundWindowHandle:s x:i y:i button:button? monitorIndex:i? expectedProcessId:i? expectedWindowTitle:s? leaseMs:lease?"
     ),
     tool!(
         "mouse_up",
         "MouseUpCommand",
         DesktopWrite,
-        "Release one mouse button owned by this input session. Defaults to left.",
+        "Release session button (default left).",
         "button:button?"
     ),
     tool!(
         "key_down",
         "KeyDownCommand",
         DesktopWrite,
-        "Hold one key or modifier in the foreground. Return inputSession for subsequent Shared calls. Default 10000 ms, maximum 60000.",
+        "Hold a foreground key/modifier. Keep Shared inputSession.",
         "expectedForegroundWindowHandle:s key:s expectedProcessId:i? expectedWindowTitle:s? leaseMs:lease?"
     ),
     tool!(
         "key_up",
         "KeyUpCommand",
         DesktopWrite,
-        "Release one key owned by this input session.",
+        "Release one session key.",
         "key:s"
     ),
     tool!(
         "hold_extend",
         "HoldExtendCommand",
         DesktopWrite,
-        "Renew one live key or button from now. Specify exactly one selector. Repeat before expiry as needed.",
+        "Renew one held key or button before expiry.",
         "key:s? button:button? leaseMs:lease?"
     ),
     tool!(
         "release_all",
         "ReleaseAllCommand",
         DesktopWrite,
-        "Release all inputs owned by this input session on this device.",
+        "Release only this session's held inputs.",
         ""
     ),
     tool!(
         "screen_drag",
         "ScreenDragCommand",
         DesktopWrite,
-        "Drag between guarded screen points. An already held button stays down.",
+        "Drag in guarded screen px. Preserves a held button.",
         "expectedForegroundWindowHandle:s startX:i startY:i endX:i endY:i button:s? durationMs:i? steps:i? startMonitorIndex:i? endMonitorIndex:i? expectedProcessId:i? expectedWindowTitle:s?"
     ),
     tool!(
         "window_drag",
         "WindowDragCommand",
         DesktopWrite,
-        "Drag relative to the initial window bounds. An already held button stays down.",
+        "Drag in initial window-relative px. Preserves a held button.",
         "windowHandle:s startX:i startY:i endX:i endY:i button:s? durationMs:i? steps:i? expectedProcessId:i? expectedWindowTitle:s?"
     ),
     tool!(
         "ui_tree",
         "UiTreeCommand",
         DesktopRead,
-        "Read a bounded Windows UI Automation control tree.",
-        "windowHandle:s maxDepth:i? maxNodes:i?"
+        "Inspect nested UIA names, types and bounds. Prefer ui_find for known selectors.",
+        "windowHandle:s maxDepth:i? maxNodes:i? expectedProcessId:i?"
     ),
     tool!(
         "ui_find",
         "UiFindCommand",
         DesktopRead,
-        "Find controls in a window by automation ID, name, or control type.",
-        "windowHandle:s automationId:s? nameContains:s? controlType:s? maxDepth:i? maxResults:i?"
+        "Match UIA by ID, name, substring or type. Reuse filters and index. Wait on /found or /absent.",
+        "windowHandle:s automationId:s? name:s? nameContains:s? controlType:s? maxDepth:i? maxResults:i? expectedProcessId:i?"
     ),
     tool!(
         "ui_click",
         "UiClickCommand",
         DesktopWrite,
-        "Invoke a control in a window by automation ID, name, or control type.",
-        "windowHandle:s automationId:s? name:s? controlType:s? occurrenceIndex:i? focusWindow:b?"
+        "Invoke UIA control by selector and 0-based index. No coordinates.",
+        "windowHandle:s automationId:s? name:s? controlType:s? occurrenceIndex:i? nameContains:s? focusWindow:b? expectedProcessId:i?"
     ),
     ui_tool!(
         "ui_focus",
         "UiFocusCommand",
         DesktopWrite,
-        "Set keyboard focus to the selected control and verify focus.",
+        "Focus a UIA control and verify.",
         ""
     ),
     ui_tool!(
         "ui_get_state",
         "UiGetStateCommand",
         DesktopRead,
-        "Get a control's enabled, focus, selection, check, and expansion states.",
+        "Read enabled, focus, selection, toggle and expansion states.",
         "focusWindow:b?"
     ),
     ui_tool!(
         "ui_get_value",
         "UiGetValueCommand",
         DesktopRead,
-        "Read the value of a UI Automation control.",
+        "Read a UIA value. Passwords redacted.",
         "focusWindow:b?"
     ),
     ui_tool!(
         "ui_set_value",
         "UiSetValueCommand",
         DesktopWrite,
-        "Set or append to the selected UI Automation control's value.",
-        "value:s append:b? focusWindow:b?"
+        "Set and verify a selected UIA value. Optional append. No passwords.",
+        "value:s append:b? nameContains:s? focusWindow:b? expectedProcessId:i?"
     ),
     ui_tool!(
         "ui_get_text",
         "UiGetTextCommand",
         DesktopRead,
-        "Read bounded document, visible, or selected text from a control.",
+        "Read document, visible or selected text from a control.",
         "scope:s? startLine:i? lineCount:i? maxCharacters:i? focusWindow:b?"
     ),
     ui_tool!(
         "ui_toggle",
         "UiToggleCommand",
         DesktopWrite,
-        "Turn a UI Automation toggle on, off, or change its state.",
+        "Set on/off or toggle a UIA control.",
         "action:s? focusWindow:b?"
     ),
     ui_tool!(
         "ui_expand_collapse",
         "UiExpandCollapseCommand",
         DesktopWrite,
-        "Expand, collapse, or toggle a UI Automation control.",
+        "Expand, collapse or toggle a UIA control.",
         "action:s? focusWindow:b?"
     ),
     ui_tool!(
         "ui_select",
         "UiSelectCommand",
         DesktopWrite,
-        "Select a control, add it to the selection, or remove it from the selection.",
+        "Select a control or add/remove it from selection.",
         "action:s? focusWindow:b?"
     ),
     ui_tool!(
         "ui_range_value",
         "UiRangeValueCommand",
         DesktopWrite,
-        "Read or change a UI Automation range value.",
+        "Get or change a UIA numeric range value.",
         "action:s? value:n? focusWindow:b?"
     ),
     ui_tool!(
         "ui_scroll",
         "UiScrollCommand",
         DesktopWrite,
-        "Scroll a UI Automation control or the window's root scroll provider.",
+        "Scroll UIA provider or window root. Default page.",
         "direction:s amount:s? focusWindow:b?"
     ),
     ui_tool!(
         "ui_wait",
         "UiWaitCommand",
         DesktopRead,
-        "Wait for a control's availability, focus, enabled state, or value condition.",
+        "Wait for UIA existence, focus, enabled or value condition.",
         "condition:s? expectedValue:s? timeoutMs:i? pollIntervalMs:i?"
     ),
     ui_tool!(
         "ui_grid_read",
         "UiGridReadCommand",
         DesktopRead,
-        "Read a bounded rectangle of grid cells and headers.",
+        "Read bounded grid cells and headers. Zero-based.",
         "rowStart:i? rowCount:i? columnStart:i? columnCount:i? maxCells:i? focusWindow:b?"
     ),
     ui_tool!(
         "ui_grid_select",
         "UiGridSelectCommand",
         DesktopWrite,
-        "Select, deselect, or activate a UI Automation grid cell.",
+        "Select, deselect or activate a zero-based grid cell.",
         "row:i? column:i? action:s? focusWindow:b?"
     ),
     ui_tool!(
         "file_dialog_set_path",
         "FileDialogSetPathCommand",
         DesktopWrite,
-        "Set and verify a file dialog's file-name field. Optionally submit the verified path.",
+        "Set and verify file dialog path. Submit only if requested.",
         "path:s focusWindow:b? submit:b?"
     ),
     tool!(
         "ui_type_text",
         "UiTypeTextCommand",
         DesktopWrite,
-        "Type Unicode text into a guarded foreground window.",
+        "Type Unicode via keyboard into guarded window. Use off for sensitive input.",
         "windowHandle:s text:s automationId:s? name:s? controlType:s? occurrenceIndex:i? focusWindow:b?"
     ),
     tool!(
         "ui_hotkey",
         "UiPressKeyCommand",
         DesktopWrite,
-        "Send a key chord such as CTRL+S to a guarded foreground window.",
+        "Send chord such as CTRL+S to guarded window.",
         "windowHandle:s keys:s automationId:s? name:s? controlType:s? occurrenceIndex:i? focusWindow:b?"
+    ),
+    tool!(
+        "clipboard_read",
+        "ClipboardReadCommand",
+        DesktopRead,
+        "Ask the user first. Metadata only unless includeText + expectedSequence. Blocks protected/suspected secrets.",
+        "includeText:b? expectedSequence:i? maxCharacters:i?"
+    ),
+    tool!(
+        "clipboard_write",
+        "ClipboardWriteCommand",
+        DesktopWrite,
+        "Ask the user first. Use sequence from clipboard_read. No secrets. Requests Windows monitoring exclusion.",
+        "text:s expectedSequence:i"
     ),
     tool!(
         "clipboard_get",
         "ClipboardGetCommand",
         DesktopRead,
-        "Read clipboard text.",
+        "Legacy raw clipboard read. Prefer protected clipboard_read. Never expose secrets.",
         "maxCharacters:i?"
     ),
     tool!(
         "clipboard_set",
         "ClipboardSetCommand",
         DesktopWrite,
-        "Replace clipboard text.",
+        "Legacy raw clipboard write. Prefer clipboard_write. Never copy secrets.",
         "text:s verify:b?"
     ),
     tool!(
         "process_list",
         "ProcessListCommand",
         DesktopRead,
-        "List Windows processes.",
+        "List processes, including windowless by default.",
         "nameContains:s? includeWindowless:b? maxResults:i?"
     ),
     tool!(
         "process_wait",
         "ProcessWaitCommand",
         DesktopRead,
-        "Wait for a process selected by PID or name to appear or exit.",
+        "Wait for process by PID or name to appear or exit.",
         "processId:i? processName:s? occurrenceIndex:i? condition:s? timeoutMs:i? pollIntervalMs:i?"
     ),
     tool!(
         "window_wait",
         "WindowWaitCommand",
         DesktopRead,
-        "Wait for a selected window to appear, disappear, move to foreground, or have a matching title.",
+        "Wait for window existence, foreground or title match.",
         "windowHandle:s? processId:i? processName:s? className:s? title:s? titleContains:s? occurrenceIndex:i? condition:s? expectedTitle:s? includeInvisible:b? timeoutMs:i? pollIntervalMs:i?"
     ),
 ];
 
 pub struct Agent {
+    #[cfg(all(test, feature = "dev-execution"))]
+    pub(crate) checkbox_lab: bool,
     pub(crate) capture: desktop::feedback::Cache,
     pub desktop: bool,
     pub input: desktop::holds::Session,
     workspaces: Workspaces,
     operations: Arc<tokio::sync::Semaphore>,
-    execution: Arc<tokio::sync::Mutex<()>>,
+    execution: Arc<tokio::sync::RwLock<()>>,
     shell: powershell::Sessions,
     apps: apps::Apps,
     chrome: chrome::Browser,
@@ -885,11 +983,13 @@ impl Agent {
     pub fn new(workspaces: Workspaces, desktop: bool) -> Self {
         Self {
             desktop,
+            #[cfg(all(test, feature = "dev-execution"))]
+            checkbox_lab: false,
             capture: Default::default(),
             input: Default::default(),
             workspaces,
             operations: Arc::new(tokio::sync::Semaphore::new(4)),
-            execution: Arc::new(tokio::sync::Mutex::new(())),
+            execution: Arc::new(tokio::sync::RwLock::new(())),
             shell: powershell::Sessions::default(),
             apps: apps::Apps::default(),
             chrome: chrome::Browser::default(),
@@ -928,6 +1028,11 @@ impl Agent {
         Ok(())
     }
 
+    #[cfg(feature = "dev-execution")]
+    pub(crate) fn completion(&self, id: &str) -> Option<tokio::sync::watch::Receiver<bool>> {
+        self.shell.completion(id)
+    }
+
     pub async fn execute(self: &Arc<Self>, tool: &'static Tool, args: Value) -> ToolResult {
         self.execute_as(tool, args, self.input.owner()).await
     }
@@ -954,10 +1059,14 @@ impl Agent {
                 "Desktop tools are disabled",
             ));
         }
+        #[cfg(all(test, feature = "dev-execution"))]
+        if self.checkbox_lab && tool.access.desktop() {
+            return desktop::lab_checkbox(tool.name, &args, capture_expiry.is_some());
+        }
         if tool.hold() {
             let mut pending = desktop::holds::Pending(Some(owner.clone()));
             let guard = if matches!(tool.name, "key_down" | "mouse_down") {
-                Some(self.execution.clone().lock_owned().await)
+                Some(self.execution.clone().write_owned().await)
             } else {
                 None
             };
@@ -971,6 +1080,15 @@ impl Agent {
             return result;
         }
         if tool.command.starts_with("PowerShell") {
+            // Status and cancellation must still work while a command runs.
+            let _exclusive = if matches!(
+                tool.name,
+                "powershell_exec" | "powershell_exec_visible" | "powershell_start"
+            ) {
+                Some(self.execution.clone().write_owned().await)
+            } else {
+                None
+            };
             return self
                 .shell
                 .execute(&self.workspaces, tool.command, args)
@@ -1042,8 +1160,22 @@ impl Agent {
             .await
             .map_err(|_| ToolError::new("INTERNAL_ERROR", "UI wait task stopped unexpectedly"))?;
         }
+        // Pure workspace reads share the same barrier with exclusive mutations.
+        // Keep the permit and read lock in the worker even if the caller times out.
+        if tool.access == Access::Read && tool.name.starts_with("fs_") {
+            let agent = Arc::clone(self);
+            let guard = self.execution.clone().read_owned().await;
+            return tokio::task::spawn_blocking(move || {
+                let (_permit, _guard) = (permit, guard);
+                agent.workspaces.execute(tool.command, args)
+            })
+            .await
+            .map_err(|_| {
+                ToolError::new("INTERNAL_ERROR", "File read task stopped unexpectedly")
+            })?;
+        }
         // Waiting here lets a disconnected client drop queued commands before they start.
-        let guard = self.execution.clone().lock_owned().await;
+        let guard = self.execution.clone().write_owned().await;
         if matches!(
             tool.command,
             "GitStatusCommand"
@@ -1078,11 +1210,14 @@ impl Agent {
                 tool.command,
                 "ScreenClickCommand"
                     | "WindowClickCommand"
+                    | "ScreenMouseMoveCommand"
                     | "ScreenScrollCommand"
                     | "ScreenDragCommand"
                     | "WindowDragCommand"
                     | "UiPressKeyCommand"
                     | "UiTypeTextCommand"
+                    | "UiClickCommand"
+                    | "UiSetValueCommand"
                     | "FileDialogSetPathCommand"
             ) {
                 Some(desktop::holds::legacy(&owner, tool.command, &args)?)
@@ -1152,9 +1287,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workspace_readers_share_barrier_and_writer_waits() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let agent = workspace(dir.path(), true);
+        let p = dir.path().join("demo.txt");
+        std::fs::write(&p, "demo").unwrap();
+        let read = agent.execution.read().await;
+        let other = call(&agent, "fs_read", json!({"path":p}));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), other)
+                .await
+                .unwrap()
+                .unwrap()["content"],
+            "demo"
+        );
+        let mut writer = std::pin::pin!(call(&agent, "fs_delete", json!({"path":p})));
+        assert!(futures_util::poll!(&mut writer).is_pending());
+        assert!(p.is_file());
+        drop(read);
+        writer.await.unwrap();
+        assert!(!p.exists());
+    }
+
+    #[test]
+    fn discovery_contract_is_consistent() {
+        let mut names = std::collections::HashSet::new();
+        for t in TOOLS {
+            assert!(names.insert(t.name) && !t.description.is_empty());
+            let schema = t.schema();
+            assert_eq!(schema["additionalProperties"], false);
+            let props = schema["properties"].as_object().unwrap();
+            for key in schema["required"].as_array().unwrap() {
+                assert!(props.contains_key(key.as_str().unwrap()));
+            }
+            assert_eq!(
+                props.contains_key("autoScreenshot"),
+                desktop::feedback::supported(t.command)
+            );
+            for (name, v) in props {
+                if name == "autoScreenshot" {
+                    assert!(v.get("default").is_none());
+                }
+                if let Some(n) = v["default"].as_i64() {
+                    assert!(
+                        n >= v["minimum"].as_i64().unwrap() && n <= v["maximum"].as_i64().unwrap()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mouse_move_requires_identity_and_never_accepts_click_arguments() {
+        let tool = TOOLS.iter().find(|t| t.name == "mouse_move").unwrap();
+        let args = json!({"expectedForegroundWindowHandle":"0x123", "expectedProcessId":123,
+            "x":-25, "y":310, "autoScreenshot":"window"});
+        let valid = |v: &Value| tool.validate_local(v.as_object().unwrap()).is_ok();
+        assert!(valid(&args));
+        for field in [
+            "expectedForegroundWindowHandle",
+            "expectedProcessId",
+            "x",
+            "y",
+        ] {
+            let mut missing = args.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(!valid(&missing));
+        }
+        for field in ["button", "clickCount", "windowHandle"] {
+            let mut extra = args.clone();
+            extra[field] = json!(1);
+            assert!(!valid(&extra));
+        }
+    }
+
+    #[tokio::test]
     async fn input_queued_down_is_fenced_on_cancel_and_release_all() {
         let agent = Arc::new(Agent::new(Workspaces::new(vec![]).unwrap(), true));
-        let guard = agent.execution.lock().await;
+        let guard = agent.execution.write().await;
         let args = json!({"key":"F24","expectedForegroundWindowHandle":"0x0"});
         let old = agent.input.owner();
         {

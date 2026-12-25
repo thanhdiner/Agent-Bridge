@@ -19,6 +19,8 @@ pub struct Claims {
     #[serde(skip)]
     pub capture_session: String,
     #[serde(skip)]
+    pub pin_audit_id:Option<String>,
+    #[serde(skip)]
     pub capture_live: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub exp: u64,
     iss: String,
@@ -43,6 +45,7 @@ impl Claims {
             email_verified: false,
             pin_device: Some(device.to_owned()),
             capture_session: String::new(),
+            pin_audit_id:None,
             capture_live: None,
         }
     }

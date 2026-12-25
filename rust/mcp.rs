@@ -59,6 +59,8 @@ impl ServerHandler for Bridge {
             }
             tools.extend(catalog.tools);
         }
+        #[cfg(feature = "dev-execution")]
+        tools.push(crate::execution::definition(false));
         Ok(ListToolsResult::with_all_items(tools))
     }
 
@@ -67,6 +69,10 @@ impl ServerHandler for Bridge {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        #[cfg(feature = "dev-execution")]
+        if request.name == crate::execution::NAME {
+            return Ok(crate::execution::stdio(&self.agent, request, &context).await);
+        }
         let Some(tool) = TOOLS.iter().find(|tool| {
             tool.name == request.name && (self.agent.desktop || !tool.access.desktop())
         }) else {
@@ -79,12 +85,16 @@ impl ServerHandler for Bridge {
         if let Err(error) = tool.validate_local(&args) {
             return Ok(CallToolResult::structured_error(json!(error)).into());
         }
-        if tool.name == "screen_double_click" {
-            args.insert("clickCount".into(), json!(2));
-        }
-        if tool.name == "screen_right_click" {
-            args.insert("button".into(), json!("right"));
-        }
+        tool.apply_alias(&mut args);
+        #[cfg(feature = "dev-execution")]
+        let _lane = if tool.access == crate::tools::Access::DesktopWrite {
+            tokio::select! {
+                _ = context.ct.cancelled() => return Ok(cancelled()),
+                lane = crate::execution::lane("stdio") => Some(lane),
+            }
+        } else {
+            None
+        };
         let owner = self.agent.input.owner();
         let outcome = tokio::select! {
             biased;

@@ -68,6 +68,15 @@ impl Target<'_> {
 
 pub(super) fn execute(command: &str, input: Value, legacy: Option<&holds::Legacy>) -> ToolResult {
     let args: Args = parse(input)?;
+    if command == "ScreenMouseMoveCommand"
+        && (args.window_handle.is_some()
+            || args.expected_foreground_window_handle.is_none()
+            || args.expected_process_id.is_none_or(|pid| pid == 0))
+    {
+        return Err(ToolError::invalid(
+            "Hover requires a foreground HWND and a positive PID",
+        ));
+    }
     let handle_value = args
         .window_handle
         .as_ref()
@@ -159,6 +168,28 @@ pub(super) fn execute(command: &str, input: Value, legacy: Option<&holds::Legacy
                 "button":info["button"],"clickCount":info["clickCount"],"wasMinimized":minimized,
                 "restored":minimized && !unsafe { IsIconic(window) }.as_bool(),
                 "previousForegroundWindow":hex(previous),"isForeground":unsafe { GetForegroundWindow() }==window,"clicked":true}),
+            )
+        }
+        "ScreenMouseMoveCommand" => {
+            let pt = point(args.x, args.y)?;
+            let index = identify(pt, args.monitor_index)?;
+            shell::require_input_desktop(&[window])?;
+            target.guard(Some(pt))?;
+            if [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+                .iter()
+                .any(|key| unsafe { GetAsyncKeyState(key.0 as i32) } < 0)
+            {
+                return Err(ToolError::new(
+                    "INPUT_BUSY",
+                    "Release mouse buttons before hovering",
+                ));
+            }
+            cursor(pt)?;
+            let hit = target.guard(Some(pt))?;
+            require_cursor(pt)?;
+            Ok(
+                json!({"guard":target.description(),"x":pt.x,"y":pt.y,"monitorIndex":index,
+                "hitWindowHandle":hex(hit),"moved":true,"clicked":false}),
             )
         }
         "ScreenScrollCommand" => {

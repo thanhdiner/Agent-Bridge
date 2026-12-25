@@ -312,7 +312,10 @@ fn rename_handle(file: &File, path: &Path, overwrite: bool) -> windows::core::Re
     let name: Vec<u16> = path.as_os_str().encode_wide().collect();
     let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
     let length = name.len() * std::mem::size_of::<u16>();
-    let size = (offset + length).max(std::mem::size_of::<FILE_RENAME_INFO>());
+    // Keep a trailing UTF-16 NUL even when the name ends on an allocation
+    // boundary. FileNameLength counts only the path bytes.
+    let size = (offset + length + std::mem::size_of::<u16>())
+        .max(std::mem::size_of::<FILE_RENAME_INFO>());
     let mut buffer = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
     let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
     unsafe {
@@ -422,5 +425,20 @@ impl Tree {
             }
         }
         Ok(())
+    }
+}
+
+#[test]
+fn rename_preserves_exact_name_at_each_alignment() {
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    for n in 1..=8 {
+        let src = dir.path().join("source");
+        let dst = dir.path().join("x".repeat(n));
+        fs::write(&src, b"fixture").unwrap();
+        let file = open_regular(&src, true).unwrap();
+        rename_handle(&file, &dst, false).unwrap();
+        drop(file);
+        assert_eq!(fs::read(&dst).unwrap(), b"fixture");
+        assert!(!src.exists());
     }
 }

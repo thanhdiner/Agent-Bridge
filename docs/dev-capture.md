@@ -24,18 +24,18 @@ Worker lên lịch lấy ảnh sau khoảng 18 ms và chỉ nhận frame có th�
 
 ## Cách gọi
 
-Để ghi đè chế độ UI cho từng lệnh, truyền tham số `autoScreenshot` vào một trong 10 tool sau. Nhóm desktop của Shared vẫn có 21 tool trong catalog 44 tool của chủ thiết bị.
+Để ghi đè chế độ UI cho từng lệnh, truyền tham số `autoScreenshot` vào một trong 11 tool sau. Nhóm desktop của Shared có 27 tool trong catalog 52 tool của chủ thiết bị (53 khi bật `execute`).
 
 | Đích | Tool |
 | --- | --- |
-| `expectedForegroundWindowHandle` | `screen_click`, `screen_double_click`, `screen_right_click`, `screen_scroll`, `screen_drag` |
+| `expectedForegroundWindowHandle` | `screen_click`, `screen_double_click`, `screen_right_click`, `mouse_move`, `screen_scroll`, `screen_drag` |
 | `windowHandle` | `window_click`, `window_drag`, `window_focus`, `ui_hotkey`, `ui_type_text` |
 
 Không hỗ trợ đích Shell tách biệt. Giữ các điều kiện kiểm tra đích vốn có của tool. Các lệnh giữ, nhả và gia hạn input không chờ chụp ảnh. Với `window_focus` chuyển từ cửa sổ khác nên dùng `window` vì adaptive cần cửa sổ đã ở foreground để lấy ảnh mốc. Ảnh PNG tối đa 6 MiB.
 
 | Giá trị | Hành vi |
 | --- | --- |
-| Bỏ qua | Dùng chế độ UI khi được cấp quyền. Schema cũ giữ default `off`. Client tự điền giá trị này sẽ tắt ảnh |
+| Bỏ qua | Dùng cấu hình thiết bị khi đủ quyền. Auto có thể chụp mọi màn hình. Schema không tự điền mặc định. |
 | `off` | Không chụp, giữ cấu trúc kết quả cũ. Dùng cho nội dung nhạy cảm |
 | `window` | Chờ khoảng 45 ms sau thao tác rồi chụp cửa sổ, tối đa 1280 × 800 |
 | `adaptive` | Chụp mốc trước thao tác trong bộ nhớ tạm và chỉ trả ảnh sau nếu thay đổi đáng kể |

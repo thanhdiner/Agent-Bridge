@@ -9,8 +9,12 @@ pub(crate) mod holds;
 mod input;
 #[path = "desktop_process.rs"]
 mod process;
+#[path = "desktop_clipboard.rs"]
+mod protected_clipboard;
 #[path = "desktop_shell.rs"]
 pub(crate) mod shell;
+#[path = "desktop_snap.rs"]
+mod snap;
 #[path = "desktop_wait.rs"]
 mod wait;
 
@@ -52,6 +56,7 @@ pub fn scoped(command: &str, args: Value, legacy: Option<&holds::Legacy>) -> Too
             let window = handle(&args.window_handle)?;
             let previous = unsafe { GetForegroundWindow() };
             let minimized = unsafe { IsIconic(window).as_bool() };
+            snap::recover(window, legacy)?;
             focus(window)?;
             Ok(
                 json!({"windowHandle":hex(window),"previousForegroundWindow":hex(previous),
@@ -75,8 +80,12 @@ pub fn scoped(command: &str, args: Value, legacy: Option<&holds::Legacy>) -> Too
         "WindowClickCommand"
         | "WindowDragCommand"
         | "ScreenDragCommand"
+        | "ScreenMouseMoveCommand"
         | "ScreenScrollCommand" => input::execute(command, args, legacy),
-        "UiTypeTextCommand" | "UiPressKeyCommand" => keyboard(command, parse(args)?),
+        "UiTypeTextCommand" | "UiPressKeyCommand" => keyboard(command, parse(args)?, legacy),
+        "ClipboardReadCommand" | "ClipboardWriteCommand" => {
+            protected_clipboard::execute(command, args)
+        }
         "ClipboardGetCommand" => {
             let args: ClipboardArgs = parse(args)?;
             let limit = within(
@@ -305,12 +314,12 @@ pub fn focus(window: HWND) -> ToolResult<()> {
 
 struct InputQueueAttachment {
     caller: u32,
-    foreground: u32,
+    peer: u32,
 }
 
 impl Drop for InputQueueAttachment {
     fn drop(&mut self) {
-        let _ = unsafe { AttachThreadInput(self.caller, self.foreground, false) };
+        let _ = unsafe { AttachThreadInput(self.caller, self.peer, false) };
     }
 }
 
@@ -354,32 +363,59 @@ fn request_foreground_via_input_queue(
     };
     // Tokio's blocking worker may never have created a Win32 message queue.
     let _ = unsafe { PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE) };
-    let mut info = GUITHREADINFO {
-        cbSize: size_of::<GUITHREADINFO>() as u32,
-        ..Default::default()
+    let idle = |thread| {
+        let mut info = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        let busy = GUI_INMENUMODE | GUI_INMOVESIZE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE;
+        unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok()
+            && (info.flags & busy).0 == 0
+            && info.hwndCapture.is_invalid()
     };
-    let busy = GUI_INMENUMODE | GUI_INMOVESIZE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE;
-    if unsafe { GetGUIThreadInfo(source.0, &mut info) }.is_err()
-        || (info.flags & busy).0 != 0
-        || !info.hwndCapture.is_invalid()
-        // AttachThreadInput resets keyboard state. Leave ongoing user input alone.
+    let eligible = || {
+        same_windows()
+            && unsafe { IsWindowVisible(window).as_bool() && IsWindowEnabled(window).as_bool() }
+            && unsafe { GetAncestor(window, GA_ROOT) } == window
+            && unsafe { GetWindowLongW(window, GWL_EXSTYLE) } as u32 & WS_EX_NOACTIVATE.0 == 0
+    };
+    // Attaching queues resets keyboard state. Avoid both busy UI threads.
+    if !idle(source.0)
+        || !idle(identity.0)
+        || !eligible()
+        || cloaked(window)
         || (1..=254).any(|key| unsafe { GetAsyncKeyState(key) } < 0)
-        || !same_windows()
-        || !unsafe { AttachThreadInput(caller, source.0, true).as_bool() }
     {
         return Ok(false);
     }
-    let attachment = InputQueueAttachment {
-        caller,
-        foreground: source.0,
+    let attach = |peer| {
+        unsafe { AttachThreadInput(caller, peer, true) }
+            .as_bool()
+            .then(|| InputQueueAttachment { caller, peer })
     };
-    let issued = same_windows();
+    let Some(source_link) = attach(source.0) else {
+        return Ok(false);
+    };
+    // A popup can already be active on its own background queue. Joining
+    // only the foreground queue still leaves activation across queues.
+    let target_link = if identity.0 != caller && identity.0 != source.0 {
+        if !same_windows() {
+            return Ok(false);
+        }
+        let Some(link) = attach(identity.0) else {
+            return Ok(false);
+        };
+        Some(link)
+    } else {
+        None
+    };
+    let issued = eligible();
     if issued {
         let _ = unsafe { SetForegroundWindow(window) };
     }
-    // Keep both queues joined only for the activation request, never while waiting,
-    // calling UI Automation, or sending keyboard/mouse input.
-    drop(attachment);
+    // Detach in reverse order before waiting, UI Automation or any input.
+    drop(target_link);
+    drop(source_link);
     Ok(issued)
 }
 
@@ -495,7 +531,13 @@ pub(crate) fn window_list(args: WindowList) -> ToolResult {
             "isCloaked":cloaked,"isMinimized":unsafe { IsIconic(window).as_bool() },
             "isMaximized":unsafe { IsZoomed(window).as_bool() },"isForeground":window == foreground,"zOrder":z});
         if let Some(surface) = shell_surface {
-            entry["shellSurface"] = json!(surface.name());
+            entry["shellSurface"] = json!(if surface == shell::Surface::ExplorerFlyout
+                && snap::active(window)
+            {
+                "snapLayout"
+            } else {
+                surface.name()
+            });
         }
         entries.push(entry);
     }
@@ -536,8 +578,19 @@ fn process_list(args: ProcessList) -> ToolResult {
     Ok(json!({"count":entries.len(),"truncated":truncated,"processes":entries}))
 }
 
+pub(crate) fn guard_pid(window: HWND, expected: Option<u32>) -> ToolResult<()> {
+    if expected.is_some_and(|id| id == 0 || id != pid(window)) {
+        return Err(ToolError::new(
+            "WINDOW_GUARD_MISMATCH",
+            "Window PID changed",
+        ));
+    }
+    Ok(())
+}
+
 fn move_window(args: MoveWindow) -> ToolResult {
     let window = handle(&args.window_handle)?;
+    guard_pid(window, args.expected_process_id)?;
     let w = within(args.width, 1, 100_000, "width")?;
     let h = within(args.height, 1, 100_000, "height")?;
     let x = within(args.x, -100_000, 100_000, "x")?;
@@ -1032,12 +1085,14 @@ fn click(args: Click) -> ToolResult {
             ));
         }
         Some(
-            shell::surface(&shell::class(window), process).ok_or_else(|| {
-                ToolError::new(
-                    "SCREEN_HIT_TARGET_MISMATCH",
-                    "A separate target must be a Windows Start Menu or taskbar surface",
-                )
-            })?,
+            shell::surface(&shell::class(window), process)
+                .filter(|s| *s != shell::Surface::ExplorerFlyout)
+                .ok_or_else(|| {
+                    ToolError::new(
+                        "SCREEN_HIT_TARGET_MISMATCH",
+                        "A separate target must be a Windows Start Menu or taskbar surface",
+                    )
+                })?,
         )
     } else {
         None
@@ -1141,7 +1196,7 @@ fn send_input(events: &[INPUT], code: &'static str) -> ToolResult<()> {
     }
 }
 
-fn keyboard(command: &str, args: Keyboard) -> ToolResult {
+fn keyboard(command: &str, args: Keyboard, legacy: Option<&holds::Legacy>) -> ToolResult {
     let window = handle(&args.window_handle)?;
     let process = pid(window);
     let typing = command == "UiTypeTextCommand";
@@ -1174,7 +1229,17 @@ fn keyboard(command: &str, args: Keyboard) -> ToolResult {
         }
     }
 
+    let identity = window_identity(window)?;
     if args.focus_window.unwrap_or(true) {
+        if !typing
+            && !args.selector.has_filter()
+            && snap::recover(window, legacy)?
+            && matches!(keys.trim().to_ascii_uppercase().as_str(), "ESC" | "ESCAPE")
+        {
+            return Ok(
+                json!({"windowHandle":hex(window),"keys":keys,"snapDismissed":true,"inputsSent":2,"targetedControl":false}),
+            );
+        }
         focus(window)?;
     }
     shell::require_input_desktop(&[window])?;
@@ -1219,6 +1284,14 @@ fn keyboard(command: &str, args: Keyboard) -> ToolResult {
     } else {
         guard()?;
         send_input(&keyboard, "UI_KEYBOARD_INPUT_FAILED")?;
+        if matches!(
+            keys.to_ascii_uppercase().replace(' ', "").as_str(),
+            "WIN+Z" | "LWIN+Z" | "RWIN+Z"
+        ) && let Some(hwnd) = snap::observe(window, identity)
+        {
+            target["shellSurface"] = json!("snapLayout");
+            target["foregroundWindowHandle"] = json!(hwnd);
+        }
     }
     target["windowHandle"] = json!(hex(window));
     if typing {
@@ -1330,6 +1403,7 @@ pub(crate) struct WindowList {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MoveWindow {
+    expected_process_id: Option<u32>,
     window_handle: String,
     x: i32,
     y: i32,
@@ -1394,6 +1468,93 @@ struct ProcessList {
     max_results: Option<i32>,
 }
 
+// Transport fixture. Only a private hidden control, no foreground or SendInput.
+// Paint from this HWND alone, never fall back to screen pixels.
+#[cfg(all(test, feature = "dev-execution"))]
+pub(crate) fn lab_checkbox(name: &str, args: &Value, permit: bool) -> ToolResult {
+    use windows::core::w;
+    assert_eq!(name, "screen_click");
+    assert_eq!(args["expectedForegroundWindowHandle"], "0x123");
+    assert_eq!(
+        (args["x"].as_i64(), args["y"].as_i64()),
+        (Some(8), Some(12))
+    );
+    unsafe {
+        let h = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("BUTTON"),
+            w!("AgentBridge synthetic checkbox"),
+            WS_POPUP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+            0,
+            0,
+            960,
+            540,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        // A hidden button cannot receive a physical click. Model its change
+        // explicitly and verify it before measuring its real PNG response.
+        SendMessageW(h, BM_SETCHECK, Some(WPARAM(1)), None);
+        let checked = SendMessageW(h, BM_GETCHECK, None, None).0;
+        let rgb = if args["autoScreenshot"] == "window" {
+            assert!(permit);
+            // PrintWindow can refuse invisible top-level controls. Ask our
+            // own button to paint its client into a private zeroed DIB.
+            let dc = CreateCompatibleDC(None);
+            assert!(!dc.is_invalid());
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: 960,
+                    biHeight: -540,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let bmp =
+                CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            let old = SelectObject(dc, bmp.into());
+            assert!(!old.is_invalid());
+            std::ptr::write_bytes(bits.cast::<u8>(), 255, 960 * 540 * 4);
+            SendMessageW(
+                h,
+                WM_PRINTCLIENT,
+                Some(WPARAM(dc.0 as usize)),
+                Some(LPARAM((PRF_CLIENT | PRF_ERASEBKGND) as isize)),
+            );
+            let _ = GdiFlush();
+            let mut rgb = vec![0; 960 * 540 * 3];
+            bgra_to_rgb(
+                std::slice::from_raw_parts(bits.cast::<u8>(), 960 * 540 * 4),
+                &mut rgb,
+            );
+            let _ = SelectObject(dc, old);
+            let _ = DeleteObject(bmp.into());
+            let _ = DeleteDC(dc);
+            Some(rgb)
+        } else {
+            None
+        };
+        DestroyWindow(h).unwrap();
+        assert_eq!(checked, 1);
+        let mut result = json!({"clicked":true});
+        if let Some(rgb) = rgb {
+            assert!(rgb.windows(2).any(|v| v[0] != v[1]));
+            let png = encode_png(&rgb, 960, 540)?;
+            result["feedback"] = json!({"status":"captured","byteLength":png.len()});
+            result["pngBase64"] = json!(STANDARD.encode(png));
+        }
+        Ok(result)
+    }
+}
+
 #[cfg(test)]
 mod click_tests {
     use super::*;
@@ -1444,7 +1605,104 @@ mod click_tests {
         with_checkbox(false, true, true)
     }
 
+    #[cfg(feature = "dev-execution")]
+    #[test]
+    #[ignore = "isolated dev data and interactive desktop only"]
+    fn benchmark_execution_checkbox() {
+        assert!(cfg!(debug_assertions) && std::env::var_os("AGENTBRIDGE_DEV_DATA_DIR").is_some());
+        with_checkbox_mode(false, true, false, true, false)
+    }
+
+    #[test]
+    #[ignore = "interactive Snap Layout fixture"]
+    fn snap_layout_fixture() {
+        with_checkbox_mode(false, true, false, false, true)
+    }
+
+    fn snap_case(window: &str) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let a = std::sync::Arc::new(crate::tools::Agent::new(
+            crate::files::Workspaces::new(vec![]).unwrap(),
+            true,
+        ));
+        let call = |name: &str, args: Value| {
+            let t = crate::tools::TOOLS.iter().find(|t| t.name == name).unwrap();
+            t.validate_local(args.as_object().unwrap()).unwrap();
+            rt.block_on(a.execute(t, args))
+        };
+        let hot = |w: &str, k: &str| {
+            call(
+                "ui_hotkey",
+                json!({"windowHandle":w,"keys":k,"focusWindow":false,"autoScreenshot":"off"}),
+            )
+        };
+        let target = handle(window).unwrap();
+        assert!(wait_until(Duration::from_secs(2), || !(1..=254)
+            .any(|key| unsafe { GetAsyncKeyState(key) } < 0)));
+        for mode in 0..3 {
+            let result = hot(window, "WIN+Z").unwrap();
+            assert_eq!(result["shellSurface"], "snapLayout", "{result}");
+            let popup = result["foregroundWindowHandle"].as_str().unwrap();
+            let f = handle(popup).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(unsafe { GetForegroundWindow() }, f);
+            let list = call("window_list", json!({})).unwrap();
+            assert!(
+                list["windows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["windowHandle"] == popup
+                        && row["shellSurface"] == "snapLayout"
+                        && row["isForeground"] == true)
+            );
+            assert_eq!(
+                hot(window, "F24").unwrap_err().code(),
+                "UI_FOREGROUND_MISMATCH"
+            );
+            match mode {
+                0 => {
+                    call(
+                        "window_focus",
+                        json!({"windowHandle":window,"autoScreenshot":"off"}),
+                    )
+                    .unwrap();
+                }
+                1 => {
+                    hot(popup, "ESC").unwrap();
+                }
+                _ => {
+                    let r = call(
+                        "ui_hotkey",
+                        json!({"windowHandle":window,"keys":"ESC","autoScreenshot":"off"}),
+                    )
+                    .unwrap();
+                    assert_eq!(r["snapDismissed"], true);
+                }
+            }
+            assert!(wait_until(Duration::from_secs(1), || unsafe {
+                GetForegroundWindow()
+            } == target));
+            hot(window, "F24").unwrap();
+            eprintln!("Snap mode {mode}: exact popup, rejected wrong target, restored app");
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+
     fn with_checkbox(leases: bool, feedback_test: bool, bench: bool) {
+        with_checkbox_mode(leases, feedback_test, bench, false, false)
+    }
+
+    fn with_checkbox_mode(
+        leases: bool,
+        feedback_test: bool,
+        bench: bool,
+        _execution: bool,
+        snap: bool,
+    ) {
         enable_physical_coordinates();
         let list = monitors().unwrap();
         let monitor = list
@@ -1454,20 +1712,29 @@ mod click_tests {
         let origin = monitor.work;
         let (ready, handle) = mpsc::channel();
         let (stop, stopped) = mpsc::channel::<()>();
+        let borderless = !leases && !feedback_test;
         let window_thread = std::thread::spawn(move || unsafe {
             let window = CreateWindowExW(
-                (if bench {
+                (if snap {
+                    WS_EX_APPWINDOW
+                } else if bench {
                     WS_EX_APPWINDOW
                 } else {
                     WS_EX_TOOLWINDOW
                 }) | WS_EX_TOPMOST,
                 w!("STATIC"),
                 w!("AgentBridge physical click test"),
-                WS_POPUP | WS_CAPTION | WS_VISIBLE,
+                if snap {
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE
+                } else if borderless {
+                    WS_POPUP
+                } else {
+                    WS_POPUP | WS_CAPTION | WS_VISIBLE
+                },
                 origin.left + 30,
                 origin.top + 30,
-                if bench { 960 } else { 240 },
-                if bench { 540 } else { 140 },
+                if bench || snap { 960 } else { 240 },
+                if bench || snap { 540 } else { 140 },
                 None,
                 None,
                 None,
@@ -1511,7 +1778,7 @@ mod click_tests {
                 w!("STATIC"),
                 w!("AgentBridge focus peer fixture"),
                 WS_POPUP | WS_CAPTION | WS_VISIBLE,
-                origin.left + if bench { 1000 } else { 290 },
+                origin.left + if bench || snap { 1000 } else { 290 },
                 origin.top + 30,
                 235,
                 120,
@@ -1521,7 +1788,11 @@ mod click_tests {
                 None,
             )
             .unwrap();
-            let _ = SetForegroundWindow(window);
+            if borderless {
+                let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+            } else {
+                let _ = SetForegroundWindow(window);
+            }
             ready.send((hex(window), hex(checkbox), hex(peer))).unwrap();
             let mut message = MSG::default();
             while matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty)) {
@@ -1538,42 +1809,9 @@ mod click_tests {
         let child = self::handle(&checkbox).unwrap();
         let box_rect = rect(child).unwrap();
         let fixture = self::handle(&window).unwrap();
-        // Activate only the test-owned window with a real caption click when
-        // Windows denies programmatic foreground activation in the test runner.
+        // Exercise real activation. A caption click would hide a failed focus request.
         let activate = || -> ToolResult<()> {
-            if require_foreground(fixture).is_ok() {
-                return Ok(());
-            }
-            let area = rect(fixture)?;
-            let point = POINT {
-                x: area.left + (area.right - area.left) / 2,
-                y: area.top + 14,
-            };
-            let foreground = unsafe { GetForegroundWindow() };
-            shell::require_input_desktop(&[fixture, foreground])?;
-            unsafe { SetCursorPos(point.x, point.y) }
-                .map_err(|error| os("SCREEN_INPUT_FAILED", error))?;
-            input::require_cursor(point)?;
-            let hit = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
-            if hit != fixture || unsafe { GetForegroundWindow() } != foreground {
-                return Err(ToolError::new(
-                    "SCREEN_HIT_TARGET_MISMATCH",
-                    "Test caption is no longer at the verified point",
-                ));
-            }
-            send_input(
-                &[
-                    mouse_event(MOUSEEVENTF_LEFTDOWN),
-                    mouse_event(MOUSEEVENTF_LEFTUP),
-                ],
-                "SCREEN_INPUT_FAILED",
-            )?;
-            for _ in 0..25 {
-                if require_foreground(fixture).is_ok() {
-                    return Ok(());
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            execute("WindowFocusCommand", json!({"windowHandle":window}))?;
             require_foreground(fixture)
         };
         if leases || feedback_test {
@@ -1581,6 +1819,20 @@ mod click_tests {
             unsafe { GetCursorPos(&mut old) }.unwrap();
             let result = std::panic::catch_unwind(|| {
                 activate().unwrap();
+                if snap {
+                    snap_case(&window);
+                    return;
+                }
+                #[cfg(feature = "dev-execution")]
+                if _execution {
+                    crate::execution::tests::desktop_bench(
+                        &window,
+                        box_rect.left + 8,
+                        (box_rect.top + box_rect.bottom) / 2,
+                        || unsafe { SendMessageW(child, BM_GETCHECK, None, None) }.0,
+                    );
+                    return;
+                }
                 if bench {
                     feedback::benchmark(&window, box_rect);
                     return;

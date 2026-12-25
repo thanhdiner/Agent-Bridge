@@ -9,6 +9,7 @@ use windows::core::BSTR;
 pub(super) fn execute(command: &str, input: Value) -> ToolResult {
     let args: Args = parse(input.clone())?;
     let window = desktop::handle(&args.window_handle)?;
+    desktop::guard_pid(window, args.expected_process_id)?;
     let _com = Com::enter()?;
     let automation = automation()?;
     if command == "UiWaitCommand" {
@@ -55,6 +56,7 @@ pub(super) fn execute(command: &str, input: Value) -> ToolResult {
         ));
     }
     if mutate && matches!(command, "UiSetValueCommand" | "UiRangeValueCommand") {
+        desktop::guard_pid(window, args.expected_process_id)?;
         desktop::shell::require_input_desktop(&[window])?;
         verify_target(&element, window)?;
         if foreground {
@@ -1085,6 +1087,22 @@ mod tests {
                 None,
                 None,
             );
+            let button = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("BUTTON"),
+                w!("Bridge fixture"),
+                WS_CHILD | WS_VISIBLE,
+                10,
+                80,
+                130,
+                28,
+                Some(window),
+                Some(HMENU(33usize as *mut std::ffi::c_void)),
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(!button.is_invalid());
             let slider = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("msctls_trackbar32"),
@@ -1115,10 +1133,54 @@ mod tests {
             child.unwrap();
         });
         let (window, slider) = handle_rx.recv_timeout(Duration::from_secs(4)).unwrap();
+        let agent = std::sync::Arc::new(crate::tools::Agent::new(
+            crate::files::Workspaces::new(vec![]).unwrap(),
+            true,
+        ));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let call = |name: &str, args: Value| {
+            let tool = crate::tools::TOOLS.iter().find(|t| t.name == name).unwrap();
+            tool.validate_local(args.as_object().unwrap()).unwrap();
+            rt.block_on(agent.execute(tool, args))
+        };
+        let pid = std::process::id();
+        let target = json!({"windowHandle":window,"expectedProcessId":pid});
+        let tree = call("ui_tree", target.clone()).unwrap();
+        assert!(tree["nodeCount"].as_i64().unwrap() >= 4);
+        let button = json!({"windowHandle":window,"expectedProcessId":pid,"controlType":"Button","name":"Bridge fixture"});
+        let found = call("ui_find", button.clone()).unwrap();
+        assert_eq!(found["found"], true);
+        let mut click = button.clone();
+        click["focusWindow"] = json!(false);
+        assert!(call("ui_click", click).unwrap()["clickMethod"].is_string());
+        let mut wrong = target.clone();
+        wrong["expectedProcessId"] = json!(pid + 1);
+        assert_eq!(
+            call("ui_tree", wrong).unwrap_err().code(),
+            "WINDOW_GUARD_MISMATCH"
+        );
+        #[cfg(feature = "dev-execution")]
+        {
+            let plan = json!({"steps":[{"id":"check","tool":"ui_tree","args":target,
+                "wait":{"mode":"until","probe":{"tool":"ui_find","args":button},"pointer":"/found","equals":true}}]});
+            let reply = rt.block_on(crate::execution::local(
+                &agent,
+                plan.as_object().unwrap().clone(),
+                None,
+            ));
+            let v = reply.structured_content.unwrap();
+            assert_eq!(v["steps"][0]["probes"], 1, "{v}");
+        }
+        let resize = json!({"windowHandle":window,"expectedProcessId":pid,"x":-29999,"y":-29999,"width":320,"height":130});
+        let resized = call("window_resize", resize).unwrap();
+        assert_eq!(resized["bounds"]["width"], 320, "{resized}");
         let mut args = json!({"windowHandle":window,"controlType":"Edit","focusWindow":false});
         let read = execute("UiGetValueCommand", args.clone());
         args["value"] = json!("đã sửa");
-        let changed = execute("UiSetValueCommand", args.clone());
+        let changed = call("ui_set_value", args.clone());
         args.as_object_mut().unwrap().remove("value");
         let state = execute("UiGetStateCommand", args);
         let dialog = execute(

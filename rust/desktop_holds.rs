@@ -117,6 +117,8 @@ struct Reservation(usize);
 impl Reservation {
     fn take() -> ToolResult<Self> {
         unsafe {
+            // Success on a fresh mutex need not clear a prior ALREADY_EXISTS.
+            windows::Win32::Foundation::SetLastError(windows::Win32::Foundation::ERROR_SUCCESS);
             let h = CreateMutexW(None, false, w!("Local\\AgentBridge.DesktopInput.v1"))
                 .map_err(|e| os("INPUT_BUSY", e))?;
             let exists = GetLastError() == ERROR_ALREADY_EXISTS;
@@ -502,6 +504,15 @@ impl State {
             None => Reservation::take().map(Arc::new),
         }
     }
+}
+
+pub(super) fn reserve_escape() -> ToolResult<impl Drop> {
+    let mut state = lock();
+    state.sweep(Instant::now());
+    if !state.items.is_empty() {
+        return Err(busy());
+    }
+    Reservation::take()
 }
 
 pub struct Legacy {

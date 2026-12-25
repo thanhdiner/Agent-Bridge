@@ -82,7 +82,7 @@ pub fn shared_definition(mut tool: Tool) -> Tool {
         .expect("validated tool properties")
         .insert(
             "deviceId".into(),
-            json!({"type":"string","description":"Optional paired Windows device ID."}),
+            json!({"type":"string"}),
         );
     tool.icons = None;
     tool.meta = None;
@@ -1425,9 +1425,9 @@ mod tests {
         assert_eq!(eligible.len() - delegated.len(), 85);
         let core: BTreeSet<_> = crate::tools::TOOLS.iter().map(|tool| tool.name).collect();
         let built_in: BTreeSet<_> = crate::shared::built_in_tool_names().collect();
-        assert_eq!(crate::tools::TOOLS.len(), 90);
-        assert_eq!(core.len(), 90);
-        assert_eq!(built_in.len(), 100);
+        assert_eq!(crate::tools::TOOLS.len(), 94);
+        assert_eq!(core.len(), 94);
+        assert_eq!(built_in.len(), 104);
         assert_eq!(
             built_in.difference(&core).copied().collect::<BTreeSet<_>>(),
             BTreeSet::from([
@@ -1469,9 +1469,9 @@ mod tests {
             .into_iter()
             .chain(registered.keys().map(String::as_str))
             .collect();
-        assert_eq!(catalog.len(), 187);
+        assert_eq!(catalog.len(), 191);
         eprintln!(
-            "Shared inventory: 90 core + 10 gateway + 87 external = {} unique tools",
+            "Shared inventory: 94 core + 10 gateway + 87 external = {} unique tools",
             catalog.len()
         );
         for upstream in ["chrome-devtools", "playwright"] {

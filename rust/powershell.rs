@@ -127,6 +127,16 @@ struct Terminal {
 }
 
 impl Sessions {
+    #[cfg(feature = "dev-execution")]
+    pub(crate) fn completion(&self, id: &str) -> Option<watch::Receiver<bool>> {
+        let id = Uuid::parse_str(id).ok()?;
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|s| s.done.subscribe())
+    }
+
     pub async fn execute(&self, workspaces: &Workspaces, command: &str, args: Value) -> ToolResult {
         match command {
             "PowerShellExecuteVisibleCommand" => {

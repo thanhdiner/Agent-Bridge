@@ -14,6 +14,7 @@ pub(crate) fn supported(command: &str) -> bool {
             | "WindowFocusCommand"
             | "ScreenDragCommand"
             | "WindowDragCommand"
+            | "ScreenMouseMoveCommand"
             | "ScreenScrollCommand"
             | "UiTypeTextCommand"
             | "UiPressKeyCommand"
@@ -721,6 +722,14 @@ pub(super) fn windows_fixture(window: &str, peer: &str, area: RECT) {
         json!({"windowHandle":window,"autoScreenshot":"off"}),
     );
     assert!(no_image.get("feedback").is_none() && no_image.get("pngBase64").is_none());
+    let mut hover = mouse.clone();
+    hover["autoScreenshot"] = json!("off");
+    let moved = call("mouse_move", hover.clone());
+    assert_eq!(moved["moved"], true);
+    assert_eq!(moved["clicked"], false);
+    assert!(moved.get("pngBase64").is_none());
+    hover["autoScreenshot"] = json!("window");
+    assert!(call("mouse_move", hover)["pngBase64"].is_string());
     let frame = rect(handle(window).unwrap()).unwrap();
     let (x, y) = (frame.left + 75, frame.bottom - 10);
     for (name, args) in [

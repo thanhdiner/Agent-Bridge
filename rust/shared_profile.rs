@@ -59,12 +59,21 @@ pub struct DeviceStatus {
 }
 
 fn profile_path() -> PathBuf {
-    rust_data().join("shared-gateway.dat")
+    let root = rust_data();
+    if root.join("setup/pin-only").exists() {
+        root.join("setup/pin-only/shared-gateway.dat")
+    } else {
+        root.join("shared-gateway.dat")
+    }
 }
 
 impl Profile {
     pub fn load() -> Result<Option<Self>> {
-        let encrypted = match fs::read(profile_path()) {
+        Self::load_from(&profile_path())
+    }
+
+    pub(crate) fn load_from(path: &std::path::Path) -> Result<Option<Self>> {
+        let encrypted = match fs::read(path) {
             Ok(data) => data,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error).context("Reading the Windows pairing profile"),
@@ -95,8 +104,11 @@ impl Profile {
     }
 
     fn save(&self) -> Result<()> {
+        self.save_to(&profile_path())
+    }
+
+    pub(crate) fn save_to(&self, path: &std::path::Path) -> Result<()> {
         self.validate()?;
-        let path = profile_path();
         let dir = path.parent().context("Missing profile directory")?;
         fs::create_dir_all(dir)?;
         let encrypted = dpapi(serde_json::to_vec(self)?, true)?;

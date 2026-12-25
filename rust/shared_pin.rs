@@ -92,20 +92,57 @@ const AGY_CALLBACK: &str = "https://antigravity.google/oauth-callback";
 const MUSE_CALLBACK: &str = "https://agent.meta.ai/api/hatch/oauth/callback";
 const GEMINI_CALLBACK: &str =
     "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-0e2e16a0a43af2e1318b2dee";
+const DINER_GEMINI_CALLBACK: &str =
+    "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-d880d02919aca58996134e03";
 const GEMINI_CALLBACKS: &[&str] = &[
     GEMINI_CALLBACK,
+    DINER_GEMINI_CALLBACK,
     "https://oauth-redirect-sandbox.googleusercontent.com/r/user_bound_custom-mcp-0e2e16a0a43af2e1318b2dee",
     "https://oauth-redirect-test.googleusercontent.com/r/user_bound_custom-mcp-0e2e16a0a43af2e1318b2dee",
     "https://oauth-redirect.googleusercontent.com/a/user_bound_custom-mcp-0e2e16a0a43af2e1318b2dee",
     "https://oauth-redirect-sandbox.googleusercontent.com/a/user_bound_custom-mcp-0e2e16a0a43af2e1318b2dee",
     "https://oauth-redirect-test.googleusercontent.com/a/user_bound_custom-mcp-0e2e16a0a43af2e1318b2dee",
 ];
+// Codex CLI 0.180 registers /callback with an optional 12-character URL-safe
+// path token. Match raw text to reject URL-parser aliases, escapes and userinfo.
+fn loopback(uri: &str) -> Option<(&str, &str)> {
+    let (host, rest) = ["127.0.0.1", "[::1]"].into_iter().find_map(|host| {
+        Some((
+            host,
+            uri.strip_prefix("http://")?
+                .strip_prefix(host)?
+                .strip_prefix(':')?,
+        ))
+    })?;
+    let (port, path) = rest.split_once('/')?;
+    if path != "callback" {
+        let suffix = path.strip_prefix("callback/")?;
+        if suffix.len() != 12
+            || !suffix
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        {
+            return None;
+        }
+    }
+    let number = port.parse::<u16>().ok()?;
+    (number != 0 && number != 80 && number.to_string() == port).then_some((host, path))
+}
+fn registered_redirect(registered: &str, actual: &str) -> bool {
+    registered == actual
+        || loopback(registered)
+            .zip(loopback(actual))
+            .is_some_and(|(a, b)| a == b)
+}
+
 fn client_label(uri: &str) -> &'static str {
-    if uri == AGY_CALLBACK {
+    if loopback(uri).is_some() {
+        "Local CLI (loopback)"
+    } else if uri == AGY_CALLBACK {
         "Antigravity"
     } else if uri == MUSE_CALLBACK {
         "Muse"
-    } else if GEMINI_CALLBACKS.contains(&uri) {
+    } else if crate::setup::google_redirect(uri) {
         "Gemini"
     } else {
         "ChatGPT"
@@ -153,6 +190,7 @@ struct Vault {
     sessions: Vec<Family>,
 }
 struct Flow {
+    batch_disclosed: bool,
     client: String,
     redirect: String,
     challenge: String,
@@ -179,6 +217,16 @@ pub(super) struct Service {
     state: Mutex<Runtime>,
 }
 impl Service {
+    fn accepts_redirect(&self, uri: &str) -> bool {
+        if loopback(uri).is_some() {
+            return true;
+        }
+        if self.gateway.auth.is_some() {
+            return callback(uri);
+        }
+        uri == AGY_CALLBACK || uri == "https://chatgpt.com/connector_platform_oauth_redirect"
+            || crate::setup::approved_redirect(&self.path.with_file_name("redirects.json"), uri)
+    }
     pub(super) fn open(gateway: Arc<Gateway>, public: &url::Url, id: &str) -> Result<Arc<Self>> {
         ensure!(device_id_valid(id), "Invalid PIN device ID");
         let owner = gateway
@@ -187,6 +235,10 @@ impl Service {
             .unwrap()
             .paired_owner(id)
             .context("Pair the PIN device first")?;
+        if gateway.auth.is_none() {
+            ensure!(owner.issuer == crate::setup::LOCAL_OWNER && !gateway.setup_read_only,
+                "Local owner approval required");
+        }
         let origin = public.origin().ascii_serialization();
         let resource = format!("{origin}/pin/mcp");
         let binding = digest(&serde_json::to_string(&(&resource, id, &owner))?);
@@ -226,6 +278,11 @@ impl Service {
             "PIN requires desktop-only and local device approval"
         );
         Ok(service)
+    }
+    fn consent_current(&self, flow: &Flow) -> bool {
+        !flow.scope.split_ascii_whitespace().any(|s| s == "files:write")
+            || (self.gateway.development_enabled(&self.device)
+                && execution_enabled(&self.path) == flow.batch_disclosed)
     }
     fn scopes(&self) -> &'static str {
         if self.gateway.development_enabled(&self.device) {
@@ -334,7 +391,7 @@ async fn protect(State(s): State<Arc<Service>>, mut req: Request, next: Next) ->
                 .find(|f| eq(&f.access, &hash) && f.exp > now() && f.until > now())
                 .map(|f| {
                     let gemini = vault.clients.get(&f.client).is_some_and(|c| {
-                        !c.redirects.is_empty() && c.redirects.iter().all(|u| GEMINI_CALLBACKS.contains(&u.as_str()))
+                        !c.redirects.is_empty() && c.redirects.iter().all(|u| crate::setup::google_redirect(u))
                     });
                     (f.exp, f.used.len(), f.audit_id.clone(), f.scope.clone(), gemini)
                 })
@@ -359,6 +416,7 @@ async fn protect(State(s): State<Arc<Service>>, mut req: Request, next: Next) ->
     let mut claims = Claims::for_pin(&s.owner, &s.device, exp, scope);
     let access = digest(token.unwrap());
     claims.capture_session = access.clone();
+    claims.pin_audit_id=Some(audit.clone());
     let service = Arc::downgrade(&s);
     claims.capture_live = Some(Arc::new(move || {
         service.upgrade().is_some_and(|s| {
@@ -378,6 +436,9 @@ async fn protect(State(s): State<Arc<Service>>, mut req: Request, next: Next) ->
     }
     let post = req.method() == axum::http::Method::POST;
     req.extensions_mut().insert(claims);
+    #[cfg(feature = "dev-execution")]
+    let response = batch_cancel::forward(&s.gateway, req, next).await;
+    #[cfg(not(feature = "dev-execution"))]
     let response = next.run(req).await;
     if post && response.status().is_success() {
         eprintln!(
@@ -394,7 +455,7 @@ struct Registration {
     redirect_uris: Vec<String>,
     token_endpoint_auth_method: Option<String>,
 }
-async fn register(State(s): State<Arc<Service>>, Json(reg): Json<Registration>) -> Response {
+async fn register(State(s): State<Arc<Service>>, Json(mut reg): Json<Registration>) -> Response {
     let method = reg
         .token_endpoint_auth_method
         .unwrap_or_else(|| "client_secret_basic".into());
@@ -405,9 +466,26 @@ async fn register(State(s): State<Arc<Service>>, Json(reg): Json<Registration>) 
         eprintln!("PIN OAuth DCR rejected reason=invalid_client_metadata");
         return fail("invalid_client_metadata");
     }
+    // Gemini can propose its full six-URI bundle. Negotiate only the approved
+    // production URI (RFC 7591 §3.2.1), both in the response and in the vault.
+    // Never filter arbitrary mixed requests or accept an alias at authorization.
+    if s.gateway.auth.is_some()
+        && method == "client_secret_post"
+        && reg.redirect_uris.len() == 6
+        && crate::setup::local_pin::callbacks(DINER_GEMINI_CALLBACK).is_ok_and(|bundle| {
+            bundle.len() == 6 && bundle.iter().all(|uri| reg.redirect_uris.contains(uri))
+        })
+    {
+        reg.redirect_uris.retain(|uri| uri == DINER_GEMINI_CALLBACK);
+    }
+    if reg.redirect_uris.iter().any(|u| loopback(u).is_some())
+        && (method != "none" || reg.redirect_uris.len() != 1)
+    {
+        return fail("invalid_redirect_uri");
+    }
     if reg.redirect_uris.is_empty()
         || reg.redirect_uris.len() > 8
-        || !reg.redirect_uris.iter().all(|u| callback(u))
+        || !reg.redirect_uris.iter().all(|u| s.accepts_redirect(u))
     {
         eprintln!(
             "PIN OAuth DCR rejected reason=invalid_redirect_uri count={} method={method}",
@@ -469,7 +547,7 @@ async fn authorize(State(s): State<Arc<Service>>, RawQuery(q): RawQuery) -> Resp
         .unwrap_or_else(|| s.scopes());
     if !resource_ok(&s, &a)
         || !s.allowed()
-        || !callback(redirect)
+        || !s.accepts_redirect(redirect)
         || get_arg(&a, "response_type") != "code"
         || get_arg(&a, "code_challenge_method") != "S256"
         || state.is_empty()
@@ -479,7 +557,7 @@ async fn authorize(State(s): State<Arc<Service>>, RawQuery(q): RawQuery) -> Resp
     {
         eprintln!(
             "PIN OAuth authorize rejected reason=invalid_request redirect_ok={} pkce={} response_type={} state_len={} challenge_len={}",
-            callback(redirect),
+            s.accepts_redirect(redirect),
             get_arg(&a, "code_challenge_method"),
             get_arg(&a, "response_type"),
             state.len(),
@@ -507,7 +585,7 @@ async fn authorize(State(s): State<Arc<Service>>, RawQuery(q): RawQuery) -> Resp
         .vault
         .clients
         .get(client)
-        .is_some_and(|c| c.redirects.iter().any(|v| v == redirect))
+        .is_some_and(|c| c.redirects.iter().any(|v| registered_redirect(v, redirect)))
     {
         return fail("invalid_client");
     }
@@ -517,10 +595,13 @@ async fn authorize(State(s): State<Arc<Service>>, RawQuery(q): RawQuery) -> Resp
     let nonce = random();
     let tag = &nonce[..8];
     let client_label = client_label(redirect);
-    let notice = if scope.split_ascii_whitespace().any(|x| x == "files:write") {
-        "<p><strong>Quyền phát triển của chủ thiết bị</strong> — đọc, ghi, xóa tệp và chạy PowerShell với quyền người dùng Windows. Chỉ duyệt nếu bạn yêu cầu đủ 44 công cụ.</p>"
+    let development = scope.split_ascii_whitespace().any(|x| x == "files:write");
+    let batch_disclosed = development && execution_enabled(&s.path);
+    let rights = preset_rights(development, batch_disclosed);
+    let notice = if development {
+        format!("<p><strong>Quyền phát triển của chủ thiết bị</strong></p><p>{rights}</p>")
     } else {
-        ""
+        format!("<p>{rights}</p>")
     };
     let page = format!(
         r#"<!doctype html><html lang="vi"><meta charset="utf-8"><title>AgentBridge</title>
@@ -531,6 +612,7 @@ async fn authorize(State(s): State<Arc<Service>>, RawQuery(q): RawQuery) -> Resp
     <button>Cho phép</button></form></html>"#
     );
     r.pending = Some(Flow {
+        batch_disclosed,
         client: client.into(),
         redirect: redirect.into(),
         challenge: challenge.into(),
@@ -558,6 +640,10 @@ async fn approve(State(s): State<Arc<Service>>, headers: HeaderMap, body: String
         return fail("access_denied");
     };
     if p.end <= Instant::now() || !eq(&p.nonce, get_arg(&a, "nonce")) {
+        return fail("access_denied");
+    }
+    if !s.consent_current(p) {
+        r.pending = None;
         return fail("access_denied");
     }
     if !eq(&p.pin, get_arg(&a, "pin")) {
@@ -643,6 +729,7 @@ async fn exchange(State(s): State<Arc<Service>>, headers: HeaderMap, body: Strin
             };
             let verifier = get_arg(&f, "code_verifier");
             if p.end <= Instant::now()
+                || !s.consent_current(p)
                 || client != p.client
                 || p.redirect != get_arg(&f, "redirect_uri")
                 || !(43..=128).contains(&verifier.len())
