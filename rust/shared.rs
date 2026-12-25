@@ -142,7 +142,7 @@ pub(crate) fn preset_notice(development: bool, store_file: &std::path::Path) -> 
     preset_rights(development, development && execution_enabled(store_file))
 }
 
-fn preset_rights(development: bool, batch: bool) -> String {
+pub(crate) fn preset_rights(development: bool, batch: bool) -> String {
     let desktop = DESKTOP_ONLY.len();
     if !development {
         return format!("{desktop} công cụ để xem và điều khiển desktop.");

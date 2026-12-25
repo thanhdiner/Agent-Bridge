@@ -1,0 +1,11 @@
+﻿AgentBridge cho ChatGPT web và Muse • Windows 10 2004 trở lên, x64
+
+Chỉ cài trên máy của bạn. Ứng dụng không kèm tài khoản, tên miền, mã PIN hay quyền đã duyệt. Cài xong chưa có ứng dụng nào được điều khiển máy. Không cần cài Codex CLI.
+
+1. Mở Thiết lập ChatGPT và Muse từ Start. Dùng tài khoản ngrok của chính bạn, cài ngrok bằng nút WinGet nếu chưa có. Dán Agent authtoken vào đúng ô trong trình thiết lập trên máy bạn. Không gửi mã qua chat. Chọn “Tìm URL và kiểm tra”. Xác minh đúng tên miền HTTPS của bạn.
+2. Chọn “OAuth/PIN (không Auth0)”. Chọn Desktop nếu chỉ cần xem và điều khiển màn hình. Tùy chọn mở rộng cho phép đọc, ghi và xóa tệp, clipboard, chạy PowerShell và gọi nhiều thao tác bằng execute với quyền người dùng Windows. Chỉ chủ máy tự xác nhận nếu hiểu và đồng ý. Không tự bật owner trusted.
+3. Chọn “Kiểm tra kết nối” và “Sao chép URL” ở trang PIN. URL phải kết thúc bằng /pin/mcp. Không dùng đường /mcp riêng lẻ, URL của máy khác hoặc token tĩnh.
+4. ChatGPT web cần tài khoản được phép tạo ứng dụng MCP. Tạo ứng dụng riêng với URL đã sao chép, xác thực OAuth. Nếu ChatGPT cấp callback riêng, đối chiếu URL từ chính ChatGPT rồi dùng “Duyệt redirect” trên trang PIN. Không công khai ứng dụng.
+5. Trong Muse, thêm kết nối MCP riêng với cùng URL và OAuth. Callback Muse được hỗ trợ chính xác tại https://agent.meta.ai/api/hatch/oauth/callback.
+6. Duyệt riêng từng ứng dụng. Mở AgentBridge ở khay hệ thống, vào Cấu hình. Kiểm tra tên ứng dụng, tên miền, mã yêu cầu trùng khớp. Chủ máy tự lấy và nhập PIN dùng một lần trên đúng tên miền trong 120 giây. Không chia sẻ màn hình khi nhập thông tin bí mật.
+7. Kiểm tra device_status trên từng client. Chỉ tiếp tục nếu đúng máy. Giữ AgentBridge và ngrok hoạt động trong lúc dùng. Nếu cần ngắt quyền, thu hồi các phiên ở Cấu hình rồi thoát AgentBridge. Trước khi gỡ, thu hồi phiên và ngắt kết nối cả hai ứng dụng. Gỡ cài đặt không tự xóa dữ liệu cấu hình của người dùng.

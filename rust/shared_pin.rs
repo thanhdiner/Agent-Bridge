@@ -224,7 +224,7 @@ impl Service {
         if self.gateway.auth.is_some() {
             return callback(uri);
         }
-        uri == AGY_CALLBACK || uri == "https://chatgpt.com/connector_platform_oauth_redirect"
+        uri == AGY_CALLBACK || uri == MUSE_CALLBACK || uri == "https://chatgpt.com/connector_platform_oauth_redirect"
             || crate::setup::approved_redirect(&self.path.with_file_name("redirects.json"), uri)
     }
     pub(super) fn open(gateway: Arc<Gateway>, public: &url::Url, id: &str) -> Result<Arc<Self>> {

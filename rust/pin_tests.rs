@@ -912,6 +912,7 @@ async fn standalone_pin_clients_without_oidc() -> Result<()> {
     let gpt = "https://chatgpt.com/connector/oauth/test_app";
     for (redirect, dev) in [
         (AGY_CALLBACK, false),
+        (MUSE_CALLBACK, true),
         (
             "https://chatgpt.com/connector_platform_oauth_redirect",
             true,
@@ -986,6 +987,11 @@ async fn standalone_pin_clients_without_oidc() -> Result<()> {
                 .post(format!("{}/pin/register", lab.base))
                 .json(&json!({"redirect_uris":uris,"token_endpoint_auth_method":"none"}))
         };
+        if redirect == MUSE_CALLBACK {
+            for bad in [format!("{redirect}?extra=1"), format!("{redirect}/"), redirect.replace("meta.ai", "meta.ai.invalid")] {
+                assert_eq!(register(vec![bad]).send().await?.status(), 400);
+            }
+        }
         let mut redirects = vec![redirect.to_owned()];
         if redirect == google || redirect == gpt {
             assert_eq!(register(redirects.clone()).send().await?.status(), 400);
@@ -1022,7 +1028,7 @@ async fn standalone_pin_clients_without_oidc() -> Result<()> {
         let list: Value = lab.list(a).send().await?.json().await?;
         assert_eq!(
             list["result"]["tools"].as_array().unwrap().len(),
-            if dev { 55 } else { 30 }
+            if dev { 55 + usize::from(cfg!(feature = "dev-execution")) } else { 30 }
         );
         let restarted = Service::open(
             lab.service.gateway.clone(),

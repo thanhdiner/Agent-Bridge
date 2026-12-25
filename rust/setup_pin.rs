@@ -36,6 +36,8 @@ pub(super) fn host_at(root: &Path) -> Result<Option<HostSettings>> {
 pub(super) enum Approval {
     Desktop,
     Development,
+    #[cfg(feature = "dev-execution")]
+    DevelopmentWithBatch,
 }
 
 pub(super) fn install(root: &Path, draft: &Draft, approval: Approval) -> Result<HostSettings> {
@@ -96,8 +98,12 @@ pub(super) fn install(root: &Path, draft: &Draft, approval: Approval) -> Result<
     }
     .save_to(&dir.join("shared-gateway.dat"))?;
     fs::write(dir.join(format!("{id}.desktop-only")), b"")?;
-    if matches!(approval, Approval::Development) {
+    if !matches!(approval, Approval::Desktop) {
         fs::write(dir.join(format!("{id}.owner-dev")), id.as_bytes())?;
+    }
+    #[cfg(feature = "dev-execution")]
+    if matches!(approval, Approval::DevelopmentWithBatch) {
+        fs::write(dir.join("execution.dev"), b"")?;
     }
     let host = HostSettings {
         public_origin: public.to_string(),
@@ -184,7 +190,11 @@ pub(crate) fn fixture(root: &Path, development: bool) -> Result<HostSettings> {
         root,
         &draft,
         if development {
-            Approval::Development
+            #[cfg(feature = "dev-execution")]
+            let approval = Approval::DevelopmentWithBatch;
+            #[cfg(not(feature = "dev-execution"))]
+            let approval = Approval::Development;
+            approval
         } else {
             Approval::Desktop
         },
@@ -225,6 +235,7 @@ mod tests {
                 assert_eq!(store.paired_owner(&id).unwrap().issuer, LOCAL_OWNER);
                 assert!(dir.join(format!("{id}.desktop-only")).exists());
                 assert_eq!(dir.join(format!("{id}.owner-dev")).exists(), development);
+                assert_eq!(dir.join("execution.dev").is_file(), development && cfg!(feature = "dev-execution"));
             }
             assert!(install(root, &draft, Approval::Development).is_err());
             assert_eq!(bytes, fs::read(root.join("setup/draft.json"))?);

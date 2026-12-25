@@ -611,8 +611,8 @@ impl View {
         section.set(Some(5));
         label("1. Chủ máy chọn quyền và xác nhận ghép Windows này. Mỗi ứng dụng cần được duyệt bằng PIN một lần, có hiệu lực 120 giây. Không chia sẻ PIN qua chat.",18,52,742,46)?;
         button("Ghép và chạy · Desktop", PIN_DESKTOP,18,104,322)?;
-        button("Ghép và chạy · Desktop, tệp và PowerShell", PIN_DEV,350,104,409)?;
-        label("2. Dùng URL dưới đây với OAuth (DCR + PKCE S256) trong ChatGPT, Gemini hoặc Antigravity.",18,159,742,38)?;
+        button(if cfg!(feature = "dev-execution") { "Desktop, tệp, PowerShell và execute" } else { "Ghép và chạy · Desktop, tệp và PowerShell" }, PIN_DEV,350,104,409)?;
+        label("2. Dùng URL dưới đây với OAuth (DCR + PKCE S256) trong ChatGPT web hoặc Muse.",18,159,742,38)?;
         let pin_url = field("", ES_READONLY as u32, 215, 18, 201, 556)?;
         button("Sao chép URL", PIN_COPY,585,198,174)?;
         label("3. Nếu Gemini hoặc ChatGPT cấp URI chuyển hướng riêng, dán URI từ ứng dụng vào đây. Chỉ duyệt khi đúng ứng dụng của bạn, rồi kết nối lại.",18,247,742,44)?;
@@ -1024,11 +1024,15 @@ impl View {
                 let draft = self.draft();
                 let public = origin(&draft.public_origin)?;
                 let approval = if id == PIN_DEV {
-                    local_pin::Approval::Development
+                    #[cfg(feature = "dev-execution")]
+                    let choice = local_pin::Approval::DevelopmentWithBatch;
+                    #[cfg(not(feature = "dev-execution"))]
+                    let choice = local_pin::Approval::Development;
+                    choice
                 } else {
                     local_pin::Approval::Desktop
                 };
-                let rights = crate::shared::preset_notice(id == PIN_DEV, &file("pin-only/devices.json"));
+                let rights = crate::shared::preset_rights(id == PIN_DEV, id == PIN_DEV && cfg!(feature = "dev-execution"));
                 if self.confirm(w!("Chủ máy xác nhận ghép và cấp quyền"), &format!(
                     "Tạo chủ máy cục bộ và ghép Windows này với {public}pin/mcp qua ngrok?\nCác phiên được bạn duyệt PIN sẽ có {} Chỉ đồng ý nếu bạn là chủ máy và kiểm soát tên miền này.\nngrok: {}",rights,draft.ngrok.display())) {
                     self.start(async move {

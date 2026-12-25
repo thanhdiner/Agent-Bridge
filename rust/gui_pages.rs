@@ -1424,7 +1424,7 @@ impl Pages {
         set_text(self.info, &info);
         set_text(self.drives_info, &pin_line);
         let guide = if local_pin {
-            format!("OAuth/PIN độc lập\r\nChatGPT, Gemini và Antigravity dùng {synced_domain}/pin/mcp (OAuth, PKCE S256).\r\nDuyệt redirect riêng trong Thiết lập self-host. Đối chiếu mã yêu cầu và tên ứng dụng trước khi lấy PIN. Chỉ nhập PIN tại đúng tên miền. PIN dùng một lần trong 120 giây. Thu hồi phiên để ngắt quyền.")
+            format!("OAuth/PIN độc lập\r\nChatGPT web và Muse dùng {synced_domain}/pin/mcp (OAuth, PKCE S256).\r\nDuyệt redirect riêng trong Thiết lập self-host. Đối chiếu mã yêu cầu và tên ứng dụng trước khi lấy PIN. Chỉ nhập PIN tại đúng tên miền. PIN dùng một lần trong 120 giây. Thu hồi phiên để ngắt quyền.")
         } else if cfg!(debug_assertions) {
             guide
         } else {
