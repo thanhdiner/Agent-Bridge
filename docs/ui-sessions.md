@@ -1,6 +1,23 @@
 # Phiên kiểm tra UI trên Windows
 
-Phiên dành cho thao tác kiểm tra ngắn. Gọi từng tool riêng, cùng thiết bị và cùng phiên xác thực. Shared cần cả quyền đọc và điều khiển desktop. Các guard hiện có vẫn áp dụng. Mỗi Agent chỉ nhận một phiên UI đang hoạt động. Không dùng chung với `inputSession` giữ phím/chuột hoặc trong `execute`.
+Phiên dành cho thao tác kiểm tra ngắn. Giữ cùng thiết bị và phiên xác thực. Shared cần cả quyền đọc và điều khiển desktop. Các guard hiện có vẫn áp dụng. Mỗi Agent chỉ nhận một phiên UI đang hoạt động. Không dùng chung với `inputSession` giữ phím/chuột hoặc chuyển UUID vào batch.
+
+## Batch tự khôi phục từ RC5
+
+Gọi `execute` một lần. Ví dụ bên dưới dùng HWND, PID và tọa độ minh họa. Tra lại bằng `window_list` và `ui_find` trước khi thao tác.
+
+```json
+{"uiSession":true,"steps":[
+  {"id":"focus","tool":"window_focus","args":{"windowHandle":"0x1234"}},
+  {"id":"model","tool":"screen_click","args":{"expectedForegroundWindowHandle":"0x1234","expectedProcessId":123,"x":147,"y":979},
+   "wait":{"mode":"until","probe":{"tool":"ui_find","args":{"windowHandle":"0x1234","expectedProcessId":123,"controlType":"Menu","maxDepth":16}},"pointer":"/found","equals":true}},
+  {"id":"usage","tool":"mouse_move","args":{"expectedForegroundWindowHandle":"0x1234","expectedProcessId":123,"x":222,"y":888}}
+]}
+```
+
+Mặc định `uiSession:false` giữ cách chạy cũ. Khi bật, chỉ dùng các thao tác có theo dõi bên dưới, lệnh đọc desktop và `device_status` trên Shared. Cần ít nhất một thao tác theo dõi. Tối đa 32 bước tuần tự, timeout mặc định 30 giây, tối đa 55 giây. Hai lệnh điều khiển phiên cũng phải được cấp quyền và được tính vào `calls`. Không tự chụp ảnh. Kiểm tra `ok`, `steps`, `restore.snapshotMatched`, `restore.popupChecks` và `restore.drift`. Khi bị hủy hoặc mất kết nối, bộ hẹn giờ vẫn thử khôi phục sau timeout phiên bằng timeout batch cộng 5 giây kể từ lúc mở phiên.
+
+Shared chỉ thử lại khi `UI_SESSION_BUSY` và `started:false`, tối đa 3 lần sau 250, 500, 750 ms trong ngân sách còn lại. Khi vẫn bận hãy đợi theo `retryAfterMs` và kiểm tra lại màn hình. Với `UI_CHANGED` hoặc mất phản hồi, không lặp lại batch mù quáng. Chờ người dùng thao tác xong, đọc lại trạng thái, lập yêu cầu mới nếu cần. Guard có thể để nguyên menu nếu desktop đã thay đổi. Muốn giữ thay đổi hoặc khôi phục một phần, dùng phiên thủ công.
 
 ## Ví dụ
 

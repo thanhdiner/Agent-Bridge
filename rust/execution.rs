@@ -48,10 +48,11 @@ pub async fn lane(id: &str) -> OwnedMutexGuard<()> {
 
 pub fn definition(shared: bool) -> Tool {
     let mut schema = json!({"type":"object","additionalProperties":false,"required":["steps"],"properties":{
+        "uiSession":{"type":"boolean","default":false,"description":"Managed, <=55s. Serial tracked UI actions + desktop reads. No nested session IDs. Auto full restore, check restore.snapshotMatched. Shared retries busy before start only. UI_CHANGED: stop and re-observe."},
         "requestConfirmation":{"type":"boolean","description":"PS launch, clipboard, fs_copy/move/delete/rmdir: client approval or explicit owner trust for execute + every tool/probe. Flag alone grants nothing."},
         "timeoutMs":{"type":"integer","minimum":1,"maximum":120000,"default":30000},
         "steps":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["id","tool"],"properties":{
-            "id":{"type":"string","pattern":"^[a-zA-Z0-9_-]{1,48}$"},"tool":{"type":"string"},"args":{"type":"object","description":"UI sessions require separate calls. Use {\"$ref\":\"earlierId/path\"} for a previous result."},
+            "id":{"type":"string","pattern":"^[a-zA-Z0-9_-]{1,48}$"},"tool":{"type":"string"},"args":{"type":"object","description":"Use {\"$ref\":\"earlierId/path\"} for a previous result."},
             "timeoutMs":{"type":"integer","minimum":1,"maximum":60000,"default":10000},
             "parallel":{"type":"boolean","description":"Up to 4 adjacent independent reads. No refs, when, waits, input, writes or clipboard."},
             "when":{"type":"object","additionalProperties":false,"required":["ref","equals"],"properties":{"ref":{"type":"string"},"equals":{},"not":{"type":"boolean"}}},
@@ -65,13 +66,15 @@ pub fn definition(shared: bool) -> Tool {
     if shared {
         schema["properties"]["deviceId"] = json!({"type":"string"});
     }
-    Tool::new(NAME,"Batch on one device. Stops on failure, no rollback. 256 KiB in, 8 MiB out, 3 explicit captures. Last step inherits capture policy. Sensitive: requestConfirmation=true, literal actions. After powershell_start only status/cancel. List devices separately.",schema.as_object().unwrap().clone())
+    Tool::new(NAME,"Batch on one device. Stops on failure, no rollback. 256 KiB in, 8 MiB out, 3 explicit captures. Last step inherits capture policy unless managed (off). Sensitive: requestConfirmation=true, literal actions. After powershell_start only status/cancel. List devices separately.",schema.as_object().unwrap().clone())
         .with_annotations(ToolAnnotations::new().read_only(false).destructive(true).open_world(true))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Plan {
+    #[serde(default)]
+    ui_session: bool,
     #[serde(default)]
     request_confirmation: bool,
     steps: Vec<Step>,
@@ -171,7 +174,9 @@ fn input(name: &str) -> bool {
 }
 fn check(name: &str, args: &Args) -> Result<()> {
     if matches!(name, "session_begin" | "session_end") || args.contains_key("uiSession") {
-        return Err(invalid("Use UI sessions on individual calls outside execute"));
+        return Err(invalid(
+            "Use uiSession:true on execute, not nested session controls or IDs",
+        ));
     }
     if !crate::shared::preset_allows(name, true) {
         return Err(err("UNKNOWN_TOOL", "Expected a native preset tool"));
@@ -194,6 +199,34 @@ impl Plan {
                 "CONFIRMATION_REQUIRED",
                 "Resubmit the complete batch with requestConfirmation=true for client review",
             ));
+        }
+        if self.ui_session {
+            if self.timeout_ms > 55000
+                || !self
+                    .steps
+                    .iter()
+                    .any(|s| desktop::sessions::tracked(&s.tool))
+            {
+                return Err(invalid(
+                    "Managed UI batch needs a tracked action and timeoutMs <= 55000",
+                ));
+            }
+            let allowed = |name: &str| {
+                name == "device_status"
+                    || TOOLS
+                        .iter()
+                        .any(|t| t.name == name && t.access == Access::DesktopRead)
+            };
+            for s in &self.steps {
+                if s.parallel
+                    || !(desktop::sessions::tracked(&s.tool) || allowed(&s.tool))
+                    || s.wait.probe.as_ref().is_some_and(|p| !allowed(&p.tool))
+                {
+                    return Err(invalid(
+                        "Managed UI batch: serial tracked actions, desktop reads and device_status only",
+                    ));
+                }
+            }
         }
         let mut ids = HashSet::new();
         let mut width = 0;
@@ -367,6 +400,9 @@ pub struct Routing {
 pub fn inspect(args: &Args) -> Result<Routing> {
     let plan = parse_plan(args)?;
     let mut names = std::collections::BTreeSet::new();
+    if plan.ui_session {
+        names.extend(["session_begin".to_owned(), "session_end".to_owned()]);
+    }
     let mut lists = vec![];
     for step in &plan.steps {
         names.insert(step.tool.clone());
@@ -475,7 +511,7 @@ pub async fn remote(
         Ok(r) => r,
         Err(e) => return fail(e),
     };
-    if grant.tools != route.names {
+    if grant.tools != route.names || (route.names.contains("session_begin") && !grant.capture) {
         return fail(err("FORBIDDEN", "Plan does not match grant"));
     }
     let approved = (args.get("requestConfirmation") == Some(&Value::Bool(true)))
@@ -855,6 +891,39 @@ where
     } else {
         None
     };
+    // Keep the capability out of outputs and $ref. On cancellation the
+    // normal absolute session timer still runs guarded cleanup.
+    let tag = if plan.ui_session {
+        let begin = json!({"timeoutMs":plan.timeout_ms+5000,"maxSteps":plan.steps.len()});
+        let reply = tokio::select! {biased;
+            _=cancelled(context)=>return Reply::structured_error(cancelled_error()),
+            _=tokio::time::sleep_until(deadline)=>return Reply::structured_error(timeout_error()),
+            r=call("session_begin".into(),begin.as_object().unwrap().clone())=>r
+        };
+        match unpack(reply) {
+            Ok((v, _)) if v["uiSession"].is_string() => Some(v["uiSession"].clone()),
+            Ok(_) => return Reply::structured_error(err("INVALID_RESULT", "Missing UI session")),
+            Err(mut e) => {
+                if e.is_object() {
+                    e["started"] = json!(false);
+                    if e["code"] == "UI_SESSION_BUSY" {
+                        e["retryAfterMs"] = json!(500);
+                    }
+                }
+                return Reply::structured_error(e);
+            }
+        }
+    } else {
+        None
+    };
+    let dispatch = |name: String, mut args: Args| {
+        if let Some(id) = &tag
+            && desktop::sessions::tracked(&name)
+        {
+            args.insert("uiSession".into(), id.clone());
+        }
+        call(name, args)
+    };
     let mut outputs = Outputs::new();
     let mut rows = Vec::new();
     let mut images = Vec::new();
@@ -868,12 +937,12 @@ where
         let outcomes = join_all(group.iter().map(|s| {
             execute(
                 s,
-                n == rest.len(),
+                tag.is_none() && n == rest.len(),
                 &outputs,
                 deadline,
                 context,
                 agent,
-                &call,
+                &dispatch,
             )
         }))
         .await;
@@ -929,7 +998,28 @@ where
             row["data"] = data
         }
     }
-    let data = json!({"steps":rows,"ok":!failed,"calls":calls,"images":images.len(),"elapsedMs":start.elapsed().as_millis()});
+    let restore = if let Some(id) = tag {
+        calls += 2;
+        let end = json!({"uiSession":id,"restore":"full"});
+        let report =
+            match unpack(call("session_end".into(), end.as_object().unwrap().clone()).await) {
+                Ok((v, _)) => v,
+                Err(e) => json!({"snapshotMatched":false,"error":e}),
+            };
+        failed |= report["snapshotMatched"] != true;
+        Some(report)
+    } else {
+        None
+    };
+    let mut data = json!({"steps":rows,"ok":!failed,"calls":calls,"images":images.len(),"elapsedMs":start.elapsed().as_millis()});
+    if let Some(report) = restore {
+        if failed {
+            data["recovery"] = json!(
+                "Check failed step and restore drift. Wait for idle, re-read focus, cursor and menus before a new plan. Never replay completed input."
+            );
+        }
+        data["restore"] = report;
+    }
     let mut reply = if failed {
         Reply::structured_error(data)
     } else {

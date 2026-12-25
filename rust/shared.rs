@@ -1152,6 +1152,10 @@ impl Bridge {
             && self
                 .dispatch_authorization(&owner, &id, Access::DesktopRead, true)
                 .is_some();
+        let managed = route.names.contains("session_begin");
+        if managed && !capture {
+            return reject("FORBIDDEN", "UI sessions require desktop read access.");
+        }
         let token = context.meta.get_progress_token();
         let steps = args["steps"].as_array().unwrap().len();
         let (tx, mut rx) = tokio::sync::mpsc::channel(32);
@@ -1162,23 +1166,38 @@ impl Bridge {
         if args.get("requestConfirmation")==Some(&Value::Bool(true)) {
             command["grant"]["approved_plan"]=json!(execution::approval::digest(&args));
         }
-        let check = valid.clone();
         let dispatch = async {
-            let _lane = if route.input {
-                Some(execution::lane(&id).await)
-            } else {
-                None
-            };
-            self.0
-                .agents
-                .invoke_with_progress(
-                    &id,
-                    command,
-                    None,
-                    Some(Box::new(move || check())),
-                    progress,
-                )
-                .await
+            let mut retries = 0;
+            loop {
+                let check = valid.clone();
+                let guard = if route.input {
+                    Some(execution::lane(&id).await)
+                } else {
+                    None
+                };
+                let response = self.0
+                    .agents
+                    .invoke_with_progress(
+                        &id,
+                        command.clone(),
+                        None,
+                        Some(Box::new(move || check())),
+                        progress.clone(),
+                    )
+                    .await;
+                drop(guard);
+                // Only the explicit pre-action busy result is safe to retry.
+                // Release the lane so the active client can finish its session.
+                if !managed || retries >= 3 || !response.as_ref().is_ok_and(|v|
+                    v["success"]==true && v["failed"]==true &&
+                    v["data"]["code"]=="UI_SESSION_BUSY" && v["data"]["started"]==false)
+                    || !valid() || execution::now_ms()+1000 >= deadline_ms {
+                    break response;
+                }
+                retries += 1;
+                tokio::time::sleep(Duration::from_millis(250 * retries)).await;
+                command["commandId"]=json!(Uuid::new_v4().to_string());
+            }
         };
         let notify = |n: usize| {
             let token = token.clone();

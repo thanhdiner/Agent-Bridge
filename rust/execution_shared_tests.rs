@@ -48,6 +48,25 @@ async fn execution_preset_scope_and_cleanup() -> Result<()> {
         "when":{"ref":"read/exists","equals":false}}
     ]})).await?;
     assert_eq!(denied["structuredContent"]["code"],"FORBIDDEN","{denied}");
+    let ui = json!({"uiSession":true,"steps":[{"id":"focus","tool":"window_focus","args":{"windowHandle":"0x123"}}]});
+    assert_eq!(limited.call(NAME,ui.clone()).await?["structuredContent"]["code"],"FORBIDDEN");
+    let (reply, worker) = tokio::join!(owner.call(NAME, ui), async {
+        let mut previous = Value::Null;
+        for code in ["UI_SESSION_BUSY","UI_CHANGED"] {
+            let frame = next(&mut socket).await?;
+            let cmd = &frame["arguments"][0];
+            assert_eq!(cmd["grant"]["tools"],json!(["session_begin","session_end","window_focus"]));
+            assert_ne!(cmd["commandId"],previous);
+            previous=cmd["commandId"].clone();
+            send(&mut socket,json!({"type":1,"target":"SubmitResult","arguments":[{
+                "commandId":previous,"success":true,"failed":true,
+                "data":{"code":code,"started":false}
+            }]})).await?;
+        }
+        Ok::<_,anyhow::Error>(())
+    });
+    worker?;
+    assert_eq!(reply?["structuredContent"]["code"],"UI_CHANGED");
     let plan = json!({"steps":[
         {"id":"devices","tool":"device_list"},
         {"id":"status","tool":"device_status"},

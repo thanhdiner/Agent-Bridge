@@ -59,6 +59,9 @@ pub(super) fn review(args: &Args) -> Result<String> {
             .and_then(Value::as_u64)
             .unwrap_or_else(batch_ms)
     );
+    if args.get("uiSession")==Some(&Value::Bool(true)) {
+        text.push_str("Managed UI session: begin + guarded full restore.\r\n");
+    }
     for (i, step) in args["steps"].as_array().unwrap().iter().enumerate() {
         // JSON escapes control characters. Escape bidi and invisible format controls too.
         let row = step.to_string();

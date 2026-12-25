@@ -647,3 +647,81 @@ async fn batch_review_background_session_only_allows_safe_followups() {
     p["steps"][1] = json!({"id":"write","tool":"fs_delete","args":{"path":path}});
     assert!(parse_plan(p.as_object().unwrap()).is_err());
 }
+
+#[test]
+fn managed_session_grants_and_validation() {
+    let action = json!({"id":"f","tool":"window_focus","args":{"windowHandle":"0x123"}});
+    let mut a = args(json!({"uiSession":true,"steps":[action]}));
+    let r = inspect(&a).unwrap();
+    assert!(r.input);
+    assert_eq!(
+        r.names.into_iter().collect::<Vec<_>>(),
+        ["session_begin", "session_end", "window_focus"]
+    );
+    for extra in [
+        json!({"id":"i","tool":"key_down"}),
+        json!({"id":"i","tool":"fs_write"}),
+        json!({"id":"i","tool":"session_end"}),
+        json!({"id":"i","tool":"ui_find","parallel":true}),
+        json!({"id":"i","tool":"mouse_move","args":{"uiSession":"foreign"}}),
+    ] {
+        a.insert("steps".into(), json!([action, extra]));
+        assert!(inspect(&a).is_err());
+    }
+    a.insert("steps".into(), json!([action]));
+    a.insert("timeoutMs".into(), json!(55001));
+    assert!(inspect(&a).is_err());
+}
+#[tokio::test]
+async fn managed_session_stops_and_restores_without_replay() {
+    for mode in ["busy", "changed", "drift", "ok"] {
+        let p = args(
+            json!({"uiSession":true,"steps":[{"id":"f","tool":"window_focus"},{"id":"m","tool":"mouse_move"}]}),
+        );
+        let log = Mutex::new(Vec::new());
+        let reply = run(p, "managed-test", None, None, |name, a| {
+            log.lock().unwrap().push(name.clone());
+            std::future::ready(match name.as_str() {
+                "session_begin" if mode == "busy" => {
+                    Reply::structured_error(err("UI_SESSION_BUSY", "busy"))
+                }
+                "session_begin" => Reply::structured(json!({"uiSession":"private-capability"})),
+                "session_end" => {
+                    assert_eq!(a["uiSession"], "private-capability");
+                    assert_eq!(a["restore"], "full");
+                    Reply::structured(json!({"snapshotMatched":mode=="ok"}))
+                }
+                _ => {
+                    assert_eq!(a["uiSession"], "private-capability");
+                    if mode == "changed" {
+                        Reply::structured_error(err("UI_CHANGED", "busy"))
+                    } else {
+                        Reply::structured(json!({}))
+                    }
+                }
+            })
+        })
+        .await;
+        let result = data(reply);
+        assert!(!result.to_string().contains("private-capability"));
+        let log = log.into_inner().unwrap();
+        match mode {
+            "busy" => {
+                assert_eq!(log, ["session_begin"]);
+                assert_eq!(result["started"], false);
+                assert_eq!(result["retryAfterMs"], 500);
+            }
+            "changed" => {
+                assert_eq!(log, ["session_begin", "window_focus", "session_end"]);
+                assert_eq!(result["steps"][0]["error"]["code"], "UI_CHANGED");
+            }
+            _ => {
+                assert_eq!(
+                    log,
+                    ["session_begin", "window_focus", "mouse_move", "session_end"]
+                );
+                assert_eq!(result["ok"], mode == "ok");
+            }
+        }
+    }
+}

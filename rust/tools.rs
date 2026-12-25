@@ -265,7 +265,7 @@ impl Tool {
             );
         }
         if desktop::sessions::tracked(self.name) || self.name == "session_end" {
-            properties.insert("uiSession".into(), json!({"type":"string","format":"uuid","description":"ID from session_begin. Track this action for restoration. Outside execute only. No default screenshot."}));
+            properties.insert("uiSession".into(), json!({"type":"string","format":"uuid","description":"ID from session_begin. Track this action for restoration. In execute use top-level uiSession:true instead. No default screenshot."}));
         }
         if self.name == "session_begin" {
             properties.insert(
