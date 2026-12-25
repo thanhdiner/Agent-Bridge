@@ -137,6 +137,7 @@ impl Tool {
             };
             // Advertise only limits enforced by the corresponding native handler.
             let bounds = match (self.name, name) {
+                ("ui_tree", "limit") => Some((1, 1500, 1500)),
                 ("ui_tree", "maxNodes") => Some((1, 1500, 500)),
                 ("ui_tree", "maxDepth") => Some((0, 16, 6)),
                 ("ui_find", "maxDepth") => Some((0, 16, 8)),
@@ -175,6 +176,39 @@ impl Tool {
                 property["default"] = json!(default);
             }
             match (self.name, name) {
+                (_, "compact") => {
+                    property["default"] = json!(false);
+                    property["description"] = json!(match self.name {
+                        "window_screenshot" | "screen_screenshot" =>
+                            "Return frameHash of native pixels, omit redundant metadata. Max 16M source pixels.",
+                        "window_list" =>
+                            "Omit decimal HWND and default flags (visible, enabled, not cloaked/minimized/maximized).",
+                        "ui_tree" | "ui_find" =>
+                            "Drop empty fields, default enabled=true/isPassword=false. boundsRef indexes first equal bounds on page.",
+                        "fs_list" | "fs_tree" | "fs_search" =>
+                            "Keep root + name or relativePath; omit duplicate paths/names. Page with nextOffset.",
+                        _ => "Omit empty fields.",
+                    });
+                }
+                ("screen_screenshot" | "window_screenshot", "ifFrameHash") => {
+                    property["pattern"] = json!("^[0-9a-f]{64}$");
+                    property["description"] = json!(
+                        "Previous frameHash. Same frame and geometry: unchanged=true, no PNG."
+                    );
+                }
+                ("screen_screenshot" | "window_screenshot", "maxWidth" | "maxHeight") => {
+                    property["minimum"] = json!(1);
+                    property["maximum"] = json!(4096);
+                }
+                (
+                    "window_list" | "process_list" | "ui_tree" | "ui_find" | "fs_list" | "fs_tree"
+                    | "fs_search",
+                    "offset",
+                ) => {
+                    property["minimum"] = json!(0);
+                    property["maximum"] = json!(u32::MAX);
+                    property["default"] = json!(0);
+                }
                 ("screen_scroll" | "ui_scroll", "direction") => {
                     property["enum"] = json!(["up", "down", "left", "right"])
                 }
@@ -194,6 +228,26 @@ impl Tool {
             if !property_type.ends_with('?') {
                 required.push(name);
             }
+        }
+        if desktop::sessions::tracked(self.name) || self.name == "session_end" {
+            properties.insert("uiSession".into(), json!({"type":"string","format":"uuid","description":"ID from session_begin. Track this action for restoration. Outside execute only. No default screenshot."}));
+        }
+        if self.name == "session_begin" {
+            properties.insert(
+                "timeoutMs".into(),
+                json!({"type":"integer","minimum":5000,"maximum":60000,"default":30000}),
+            );
+            properties.insert(
+                "maxSteps".into(),
+                json!({"type":"integer","minimum":1,"maximum":64,"default":32}),
+            );
+        }
+        if self.name == "session_end" {
+            properties.insert(
+                "restore".into(),
+                json!({"type":"string","enum":["full","none","partial"],"default":"full"}),
+            );
+            properties.insert("parts".into(),json!({"type":"array","minItems":1,"maxItems":4,"uniqueItems":true,"items":{"enum":["popups","tabs","focus","cursor"],"type":"string"}}));
         }
         if desktop::feedback::supported(self.command) {
             properties.insert("autoScreenshot".into(), json!({
@@ -223,26 +277,6 @@ impl Tool {
             .as_array()
             .expect("schema required array")
         {
-        if desktop::sessions::tracked(self.name) || self.name == "session_end" {
-            properties.insert("uiSession".into(), json!({"type":"string","format":"uuid","description":"ID from session_begin. Track this action for restoration. Outside execute only. No default screenshot."}));
-        }
-        if self.name == "session_begin" {
-            properties.insert(
-                "timeoutMs".into(),
-                json!({"type":"integer","minimum":5000,"maximum":60000,"default":30000}),
-            );
-            properties.insert(
-                "maxSteps".into(),
-                json!({"type":"integer","minimum":1,"maximum":64,"default":32}),
-            );
-        }
-        if self.name == "session_end" {
-            properties.insert(
-                "restore".into(),
-                json!({"type":"string","enum":["full","none","partial"],"default":"full"}),
-            );
-            properties.insert("parts".into(),json!({"type":"array","minItems":1,"maxItems":4,"uniqueItems":true,"items":{"enum":["popups","tabs","focus","cursor"],"type":"string"}}));
-        }
             let key = required.as_str().expect("required field name");
             if !args.contains_key(key) {
                 return Err(ToolError::invalid(format!("Missing {key}")));
@@ -258,6 +292,7 @@ impl Tool {
                 _ => return Err(ToolError::invalid(format!("Unknown argument {key}"))),
             };
             if !valid
+                || (key == "offset" && properties[key]["maximum"]==u32::MAX && !matches!(value.as_u64(),Some(n) if n<=u32::MAX as u64))
                 || (key == "leaseMs" && !matches!(value.as_u64(), Some(1..=60000)))
                 || properties[key]
                     .get("enum")
@@ -572,21 +607,21 @@ pub static TOOLS: &[Tool] = &[
         "ListDirectoryCommand",
         Read,
         "List direct children. Shared needs an absolute fixed-drive path.",
-        "path:s maxEntries:i?"
+        "path:s maxEntries:i? compact:b? offset:i? nameContains:s?"
     ),
     tool!(
         "fs_tree",
         "TreeCommand",
         Read,
         "List nested entries. Default depth 4, max 16.",
-        "path:s maxDepth:i? maxEntries:i? includeHidden:b?"
+        "path:s maxDepth:i? maxEntries:i? includeHidden:b? compact:b? offset:i? nameContains:s?"
     ),
     tool!(
         "fs_search",
         "SearchFilesCommand",
         Read,
         "Literal filename or UTF-8 content search. Use fs_search_context for matching lines.",
-        "path:s query:s maxDepth:i? maxResults:i?"
+        "path:s query:s maxDepth:i? maxResults:i? compact:b? offset:i? nameContains:s?"
     ),
     tool!(
         "fs_search_context",
@@ -655,8 +690,8 @@ pub static TOOLS: &[Tool] = &[
         "window_list",
         "WindowListCommand",
         DesktopRead,
-        "Get HWND, PID, physical bounds and foreground state before targeting.",
-        "includeInvisible:b? includeUntitled:b? maxWindows:i?"
+        "HWND, PID, bounds, focus. Filter by title substring or exact process name. Page with nextOffset.",
+        "includeInvisible:b? includeUntitled:b? maxWindows:i? compact:b? titleContains:s? processName:s? offset:i?"
     ),
     tool!(
         "window_focus",
@@ -690,15 +725,15 @@ pub static TOOLS: &[Tool] = &[
         "screen_screenshot",
         "ScreenScreenshotCommand",
         DesktopRead,
-        "PNG of all monitors unless monitor or region specified. Max 4096 per side.",
-        "monitorIndex:i? x:i? y:i? width:i? height:i? maxWidth:i? maxHeight:i?"
+        "PNG of desktop, monitorIndex or absolute x,y,width,height. Crop before scaling.",
+        "monitorIndex:i? x:i? y:i? width:i? height:i? maxWidth:i? maxHeight:i? compact:b? ifFrameHash:s?"
     ),
     tool!(
         "window_screenshot",
         "WindowScreenshotCommand",
         DesktopRead,
-        "Visible window rectangle as PNG, including occlusion. Default max 1920x1080.",
-        "windowHandle:s maxWidth:i? maxHeight:i?"
+        "Visible pixels incl. occlusion. Crop x,y,width,height relative to window origin. Max 1920x1080 by default.",
+        "windowHandle:s maxWidth:i? maxHeight:i? x:i? y:i? width:i? height:i? expectedProcessId:i? compact:b? ifFrameHash:s?"
     ),
     tool!(
         "screen_click",
@@ -729,6 +764,20 @@ pub static TOOLS: &[Tool] = &[
         "windowHandle:s x:i y:i button:s? clickCount:i? expectedProcessId:i? expectedWindowTitle:s?"
     ),
     tool!(
+        "session_begin",
+        "DesktopSessionBeginCommand",
+        DesktopWrite,
+        "Begin one RAM-only UI session. Pass returned uiSession to each tracked action. Absolute timeout auto-restores. No screenshots.",
+        "timeoutMs:i? maxSteps:i?"
+    ),
+    tool!(
+        "session_end",
+        "DesktopSessionEndCommand",
+        DesktopWrite,
+        "End uiSession. full=guarded reverse UI cleanup, none=keep, partial=only parts. Check drift and skipped. No content undo.",
+        "uiSession:s restore:s? parts:strings?"
+    ),
+    tool!(
         "mouse_move",
         "ScreenMouseMoveCommand",
         DesktopWrite,
@@ -755,20 +804,6 @@ pub static TOOLS: &[Tool] = &[
         DesktopWrite,
         "Release session button (default left).",
         "button:button?"
-    ),
-    tool!(
-        "session_begin",
-        "DesktopSessionBeginCommand",
-        DesktopWrite,
-        "Begin one RAM-only UI session. Pass returned uiSession to each tracked action. Absolute timeout auto-restores. No screenshots.",
-        "timeoutMs:i? maxSteps:i?"
-    ),
-    tool!(
-        "session_end",
-        "DesktopSessionEndCommand",
-        DesktopWrite,
-        "End uiSession. full=guarded reverse UI cleanup, none=keep, partial=only parts. Check drift and skipped. No content undo.",
-        "uiSession:s restore:s? parts:strings?"
     ),
     tool!(
         "key_down",
@@ -816,15 +851,15 @@ pub static TOOLS: &[Tool] = &[
         "ui_tree",
         "UiTreeCommand",
         DesktopRead,
-        "Inspect nested UIA names, types and bounds. Prefer ui_find for known selectors.",
-        "windowHandle:s maxDepth:i? maxNodes:i? expectedProcessId:i?"
+        "Nested UIA. compact=true returns flat nodes with parent indices; filters/offset/limit need compact. Prefer ui_find for selectors.",
+        "windowHandle:s maxDepth:i? maxNodes:i? expectedProcessId:i? compact:b? nameContains:s? controlType:s? offset:i? limit:i?"
     ),
     tool!(
         "ui_find",
         "UiFindCommand",
         DesktopRead,
         "Match UIA by ID, name, substring or type. Reuse filters and index. Wait on /found or /absent.",
-        "windowHandle:s automationId:s? name:s? nameContains:s? controlType:s? maxDepth:i? maxResults:i? expectedProcessId:i?"
+        "windowHandle:s automationId:s? name:s? nameContains:s? controlType:s? maxDepth:i? maxResults:i? expectedProcessId:i? compact:b? offset:i?"
     ),
     tool!(
         "ui_click",
@@ -978,7 +1013,7 @@ pub static TOOLS: &[Tool] = &[
         "ProcessListCommand",
         DesktopRead,
         "List processes, including windowless by default.",
-        "nameContains:s? includeWindowless:b? maxResults:i?"
+        "nameContains:s? includeWindowless:b? maxResults:i? compact:b? offset:i?"
     ),
     tool!(
         "process_wait",
@@ -1002,6 +1037,7 @@ pub struct Agent {
     pub(crate) capture: desktop::feedback::Cache,
     pub desktop: bool,
     pub input: desktop::holds::Session,
+    pub(crate) sessions: desktop::sessions::Sessions,
     workspaces: Workspaces,
     operations: Arc<tokio::sync::Semaphore>,
     execution: Arc<tokio::sync::RwLock<()>>,
@@ -1021,6 +1057,7 @@ impl Agent {
             checkbox_lab: false,
             capture: Default::default(),
             input: Default::default(),
+            sessions: Default::default(),
             workspaces,
             operations: Arc::new(tokio::sync::Semaphore::new(4)),
             execution: Arc::new(tokio::sync::RwLock::new(())),
@@ -1030,7 +1067,6 @@ impl Agent {
             external: None,
             external_allowlist: None,
             browser_workflows: tokio::sync::Mutex::new(()),
-    pub(crate) sessions: desktop::sessions::Sessions,
         }
     }
 
@@ -1050,7 +1086,6 @@ impl Agent {
 
     pub(crate) fn enable_fixed_drives(&mut self, cache: std::path::PathBuf) {
         self.workspaces.enable_fixed_drives(cache);
-            sessions: Default::default(),
     }
 
     pub(crate) fn use_setup_workspace(&mut self, path: std::path::PathBuf) -> anyhow::Result<()> {
@@ -1321,6 +1356,9 @@ pub fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+#[cfg(test)]
+#[path = "compact_tests.rs"]
+mod compact_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

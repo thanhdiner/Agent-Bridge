@@ -1,0 +1,11 @@
+# Truy vấn gọn
+
+Mặc định giữ nguyên định dạng. Các cờ mới áp dụng từng lệnh. Dùng window_list lọc theo processName (chính xác, không phân biệt ASCII hoa thường) hoặc titleContains. Ưu tiên ui_find khi biết tên, ID hay loại. Chỉ lấy ảnh khi cần bố cục hoặc không đọc được UIA.
+
+- window_list compact=true giữ HWND, PID, tên, title, class, zOrder, bounds, isForeground và shellSurface nếu có. isVisible, isEnabled mặc định true, isMinimized, isCloaked, isMaximized mặc định false, HWND thập phân trùng bị bỏ.
+- ui_tree compact=true trả nodes phẳng. parent là chỉ số bắt đầu từ 0 của tổ tiên gần nhất được giữ trong danh sách đã lọc, tính từ đầu mọi trang. Chỉ số toàn cục của một node bằng offset + vị trí trên trang. Bỏ phần tử bố cục rỗng, giữ nhãn và control có hành động. Lọc nameContains / controlType và limit (1–1500) cần compact. maxNodes và maxDepth vẫn giới hạn lượt quét.
+- ui_tree và ui_find compact bỏ tên / automationId rỗng, enabled=true, isPassword=false và giá trị null. boundsRef trỏ đến phần tử đầu có hình chữ nhật giống hệt trong cùng trang, bắt đầu từ 0. ui_find giữ occurrenceIndex toàn cục theo bộ lọc.
+- window_list (maxWindows), process_list, ui_find và fs_search (maxResults), fs_list và fs_tree (maxEntries), ui_tree (limit) nhận offset. Truyền lại nextOffset cùng bộ lọc. Nếu truncated mà không có nextOffset, lượt quét đã chạm trần hoặc độ sâu, cần thu hẹp phạm vi hay tăng giới hạn. Không dùng offset cũ sau khi UI / thư mục thay đổi.
+- fs_list compact ghép normalizedPath + name. fs_tree và fs_search compact ghép path + relativePath. Lọc theo nameContains trước phân trang. process_list compact bỏ trường null.
+- screen_screenshot dùng x,y,width,height tuyệt đối hoặc monitorIndex. window_screenshot dùng bốn trường tương đối với góc trái trên của cửa sổ, kèm expectedProcessId khi biết PID. Trả pixel đang hiển thị, có thể có vật che. Tọa độ bounds trả về luôn tuyệt đối. Dùng maxWidth/maxHeight sau crop.
+- compact=true trả frameHash. Lần sau truyền ifFrameHash với giá trị đó. Nếu unchanged=true, dùng lại ảnh trước. SHA-256 tính trên pixel gốc trước thu nhỏ và ngữ cảnh khung, khác sha256 của PNG. Giới hạn so sánh 16 triệu pixel đầu vào. Không duy trì kho ảnh phiên.

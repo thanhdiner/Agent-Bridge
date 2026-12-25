@@ -676,6 +676,7 @@ fn matching_windows_where(
         include_invisible: false,
         include_untitled: false,
         max_windows: Some(1000),
+        ..Default::default()
     })?;
     let title = title.map(str::to_lowercase);
     Ok(listed["windows"]

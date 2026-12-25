@@ -73,6 +73,10 @@ impl Selector {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Args {
+    #[serde(default)]
+    compact: bool,
+    offset: Option<usize>,
+    limit: Option<i32>,
     expected_process_id: Option<u32>,
     window_handle: String,
     max_depth: Option<i32>,
@@ -100,7 +104,37 @@ impl Drop for Com {
     }
 }
 
+const ACTIONS: [UIA_PROPERTY_ID; 5] = [
+    UIA_IsInvokePatternAvailablePropertyId,
+    UIA_IsSelectionItemPatternAvailablePropertyId,
+    UIA_IsTogglePatternAvailablePropertyId,
+    UIA_IsExpandCollapsePatternAvailablePropertyId,
+    UIA_IsValuePatternAvailablePropertyId,
+];
+
+fn node_cache(a: &IUIAutomation) -> ToolResult<IUIAutomationCacheRequest> {
+    unsafe {
+        let cache = a.CreateCacheRequest().map_err(failed)?;
+        for property in [
+            UIA_ControlTypePropertyId,
+            UIA_NamePropertyId,
+            UIA_AutomationIdPropertyId,
+            UIA_IsEnabledPropertyId,
+            UIA_IsPasswordPropertyId,
+            UIA_IsKeyboardFocusablePropertyId,
+            UIA_BoundingRectanglePropertyId,
+        ]
+        .into_iter()
+        .chain(ACTIONS)
+        {
+            cache.AddProperty(property).map_err(failed)?;
+        }
+        Ok(cache)
+    }
+}
+
 struct Tree {
+    cache: Option<IUIAutomationCacheRequest>,
     walker: IUIAutomationTreeWalker,
     max_depth: i32,
     limit: i32,
@@ -114,6 +148,7 @@ impl Tree {
         let walker = unsafe { automation.ControlViewWalker() }.map_err(failed)?;
         Ok(Self {
             walker,
+            cache: None,
             max_depth,
             limit,
             seen: 0,
@@ -162,10 +197,15 @@ impl Tree {
             return false;
         }
         self.seen += 1;
-        if !visit(element, describe(element), depth) {
+        if !visit(element, describe_node(element, self.cache.is_some()), depth) {
             return false;
         }
-        let mut next = unsafe { self.walker.GetFirstChildElement(element) };
+        let mut next = unsafe {
+            match &self.cache {
+                Some(c) => self.walker.GetFirstChildElementBuildCache(element, c),
+                None => self.walker.GetFirstChildElement(element),
+            }
+        };
         if depth == self.max_depth {
             self.truncated |= next.is_ok();
         } else {
@@ -173,11 +213,124 @@ impl Tree {
                 if !self.visit(&child, depth + 1, visit) {
                     return false;
                 }
-                next = unsafe { self.walker.GetNextSiblingElement(&child) };
+                next = unsafe {
+                    match &self.cache {
+                        Some(c) => self.walker.GetNextSiblingElementBuildCache(&child, c),
+                        None => self.walker.GetNextSiblingElement(&child),
+                    }
+                };
             }
         }
         true
     }
+}
+
+// Preserve every selector and guard. Bounds references always point to a
+// concrete rectangle on the same page, even if an ancestor was filtered.
+#[derive(Default)]
+struct BoundsIndex(std::collections::HashMap<[i64; 4], usize>);
+impl BoundsIndex {
+    fn shrink(&mut self, node: &mut Value, index: usize) {
+        let fields = node.as_object_mut().unwrap();
+        fields.retain(|k, v| match k.as_str() {
+            "name" | "automationId" => v != "",
+            "enabled" => v != true,
+            "valueTruncated" | "isPassword" => v != false,
+            "value" => !v.is_null(),
+            _ => true,
+        });
+        let Some(b) = fields.get("bounds") else {
+            return;
+        };
+        let key = ["x", "y", "width", "height"].map(|k| b[k].as_i64());
+        if let [Some(x), Some(y), Some(w), Some(h)] = key {
+            let first = *self.0.entry([x, y, w, h]).or_insert(index);
+            if first != index {
+                fields.remove("bounds");
+                fields.insert("boundsRef".into(), json!(first));
+            }
+        }
+    }
+}
+
+fn relevant(element: &IUIAutomationElement, node: &Value) -> bool {
+    if node["name"] != "" || node["isPassword"] == true {
+        return true;
+    }
+    // Query cached capabilities even on custom/Pane nodes. Preserve
+    // unlabelled controls if a provider omits its action properties.
+    if matches!(
+        node["controlType"].as_str(),
+        Some(
+            "Button"
+                | "Edit"
+                | "CheckBox"
+                | "RadioButton"
+                | "ComboBox"
+                | "TabItem"
+                | "ListItem"
+                | "TreeItem"
+                | "MenuItem"
+                | "Hyperlink"
+                | "Slider"
+                | "SplitButton"
+                | "Spinner"
+                | "Thumb"
+                | "ScrollBar"
+                | "DataItem"
+        )
+    ) {
+        return true;
+    }
+    unsafe {
+        element
+            .CachedIsKeyboardFocusable()
+            .is_ok_and(|v| v.as_bool())
+            || ACTIONS.iter().any(|id| {
+                element
+                    .GetCachedPropertyValue(*id)
+                    .is_ok_and(|v| bool::try_from(&v) == Ok(true))
+            })
+    }
+}
+
+fn compact_page(tree: &mut Tree, root: &IUIAutomationElement, args: &Args) -> ToolResult {
+    let limit = within(args.limit.unwrap_or(1500), 1, 1500, "limit")? as usize;
+    let offset = args.offset.unwrap_or_default();
+    let mut parents = Vec::<Option<usize>>::new();
+    let mut matched = 0;
+    let mut nodes = vec![];
+    let mut more = false;
+    let mut bounds = BoundsIndex::default();
+    tree.visit(root, 0, &mut |element, mut node, depth| {
+        parents.truncate(depth as usize);
+        let parent = parents.last().copied().flatten();
+        if !args.selector.matches(&node) || !relevant(element, &node) {
+            parents.push(parent);
+            return true;
+        }
+        if nodes.len() == limit {
+            more = true;
+            return false;
+        }
+        parents.push(Some(matched));
+        matched += 1;
+        if matched <= offset {
+            return true;
+        }
+        if let Some(i) = parent {
+            node["parent"] = json!(i);
+        }
+        bounds.shrink(&mut node, nodes.len());
+        nodes.push(node);
+        true
+    });
+    let mut out = json!({"nodes":nodes,"offset":offset,"nodeCount":nodes.len(),"visitedNodes":tree.seen,
+        "maxDepth":tree.max_depth,"maxNodes":tree.limit,"truncated":tree.truncated||more,"scanTruncated":tree.truncated});
+    if more {
+        out["nextOffset"] = json!(matched)
+    }
+    Ok(out)
 }
 
 pub fn execute(command: &str, args: Value) -> ToolResult {
@@ -193,12 +346,35 @@ pub fn execute(command: &str, args: Value) -> ToolResult {
     let process = desktop::pid(window);
     let _com = Com::enter()?;
     let automation = automation()?;
-    let root = unsafe { automation.ElementFromHandle(window) }.map_err(failed)?;
+    let cache = if args.compact {
+        Some(node_cache(&automation)?)
+    } else {
+        None
+    };
+    let root = unsafe {
+        match &cache {
+            Some(c) => automation.ElementFromHandleBuildCache(window, c),
+            None => automation.ElementFromHandle(window),
+        }
+    }
+    .map_err(failed)?;
     match command {
         "UiTreeCommand" => {
             let max_nodes = within(args.max_nodes.unwrap_or(500), 1, 1500, "maxNodes")?;
             let depth = within(args.max_depth.unwrap_or(6), 0, 16, "maxDepth")?;
             let mut tree = Tree::new(&automation, depth, max_nodes)?;
+            if args.compact {
+                tree.cache = cache;
+                let mut data = compact_page(&mut tree, &root, &args)?;
+                data["windowHandle"] = json!(desktop::hex(window));
+                data["processId"] = json!(process);
+                return Ok(data);
+            }
+            if args.selector.has_filter() || args.limit.is_some() || args.offset.is_some() {
+                return Err(ToolError::invalid(
+                    "Tree filters and pagination require compact=true",
+                ));
+            }
             let node = tree.collect(&root, 0);
             Ok(
                 json!({"windowHandle":desktop::hex(window),"processId":process,"root":node,
@@ -213,10 +389,18 @@ pub fn execute(command: &str, args: Value) -> ToolResult {
                 within(args.max_results.unwrap_or(50), 1, 200, "maxResults")? as usize;
             let depth = within(args.max_depth.unwrap_or(8), 0, 16, "maxDepth")?;
             let mut tree = Tree::new(&automation, depth, 1500)?;
+            tree.cache = cache;
             let mut hits = Vec::new();
+            let offset = args.offset.unwrap_or_default();
+            let mut matched = 0;
+            let mut bounds = BoundsIndex::default();
             let mut more = false;
             tree.visit(&root, 0, &mut |element, mut node, depth| {
                 if args.selector.matches(&node) {
+                    if matched < offset {
+                        matched += 1;
+                        return true;
+                    }
                     if hits.len() == max_results {
                         more = true;
                         return false;
@@ -239,16 +423,25 @@ pub fn execute(command: &str, args: Value) -> ToolResult {
                     }
                     node["patterns"] = json!(patterns);
                     node["depth"] = json!(depth);
-                    node["occurrenceIndex"] = json!(hits.len());
+                    node["occurrenceIndex"] = json!(matched);
+                    matched += 1;
+                    if args.compact {
+                        bounds.shrink(&mut node, hits.len());
+                    }
                     hits.push(node);
                 }
                 true
             });
-            Ok(
-                json!({"windowHandle":desktop::hex(window),"processId":process,"matches":hits,
-                "found":!hits.is_empty(),"absent":hits.is_empty() && !tree.truncated && !more,"count":hits.len(),"visitedNodes":tree.seen,"maxDepth":depth,"maxResults":max_results,
-                "truncated":tree.truncated || more}),
-            )
+            let mut data = json!({"windowHandle":desktop::hex(window),"processId":process,"matches":hits,
+                "found":matched>0,"absent":matched==0 && !tree.truncated && !more,"count":hits.len(),"visitedNodes":tree.seen,"maxDepth":depth,"maxResults":max_results,
+                "truncated":tree.truncated || more});
+            if args.compact || args.offset.is_some() {
+                data["scanTruncated"] = json!(tree.truncated);
+                if more {
+                    data["nextOffset"] = json!(matched);
+                }
+            }
+            Ok(data)
         }
         "UiClickCommand" => {
             let (element, mut node) = select(&automation, &root, &args.selector)?;
@@ -426,30 +619,37 @@ fn failed(error: windows::core::Error) -> ToolError {
 }
 
 fn describe(element: &IUIAutomationElement) -> Value {
+    describe_node(element, false)
+}
+
+fn describe_node(element: &IUIAutomationElement, cached: bool) -> Value {
+    macro_rules! get {
+        ($cached:ident,$current:ident) => {
+            if cached {
+                element.$cached()
+            } else {
+                element.$current()
+            }
+        };
+    }
     unsafe {
-        let password = element
-            .CurrentIsPassword()
-            .map_or(true, |value| value.as_bool());
+        let password =
+            get!(CachedIsPassword, CurrentIsPassword).map_or(true, |value| value.as_bool());
         let name = if password {
             String::new()
         } else {
-            element
-                .CurrentName()
+            get!(CachedName, CurrentName)
                 .map(|name| name.to_string())
                 .unwrap_or_default()
         };
-        let id = element
-            .CurrentAutomationId()
+        let id = get!(CachedAutomationId, CurrentAutomationId)
             .map(|id| id.to_string())
             .unwrap_or_default();
-        let class = element
-            .CurrentControlType()
+        let class = get!(CachedControlType, CurrentControlType)
             .map(|kind| type_name(kind.0))
             .unwrap_or("Unknown");
-        let enabled = element
-            .CurrentIsEnabled()
-            .is_ok_and(|value| value.as_bool());
-        let area = element.CurrentBoundingRectangle().unwrap_or_default();
+        let enabled = get!(CachedIsEnabled, CurrentIsEnabled).is_ok_and(|value| value.as_bool());
+        let area = get!(CachedBoundingRectangle, CurrentBoundingRectangle).unwrap_or_default();
         json!({"name":name.chars().take(500).collect::<String>(),"automationId":id.chars().take(1000).collect::<String>(),
             "controlType":class,"bounds":desktop::bounds(area),"enabled":enabled,
             "isPassword":password,"valueTruncated":false,"value":null})
@@ -504,4 +704,19 @@ fn type_name(id: i32) -> &'static str {
         .get(id.saturating_sub(50000) as usize)
         .copied()
         .unwrap_or("Unknown")
+}
+
+#[cfg(test)]
+#[test]
+fn compact_preserves_decisions() {
+    let mut index = BoundsIndex::default();
+    let mut n = json!({"bounds":{"x":0,"y":0,"width":5,"height":4},"name":"","automationId":"keep",
+        "enabled":false,"isPassword":true,"value":null,"valueTruncated":false,"occurrenceIndex":2});
+    index.shrink(&mut n, 0);
+    assert!(n["bounds"].is_object());
+    index.shrink(&mut n, 1);
+    assert_eq!(
+        n,
+        json!({"boundsRef":0,"automationId":"keep","enabled":false,"isPassword":true,"occurrenceIndex":2})
+    );
 }

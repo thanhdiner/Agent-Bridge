@@ -576,6 +576,11 @@ impl Workspaces {
         let mut entries = Vec::new();
         let mut dirs = Vec::new();
         let mut files = Vec::new();
+        let paged = args.compact || args.offset.is_some() || args.name_contains.is_some();
+        let offset = args.offset.unwrap_or_default();
+        let mut skip = offset;
+        let mut more = false;
+        let filter = args.name_contains.unwrap_or_default().to_lowercase();
         let mut search_bytes = 32 * MAX_READ;
         let truncated = walk(
             root,
@@ -583,7 +588,11 @@ impl Workspaces {
             drive_root.is_none() && (list || args.include_hidden),
             |path, meta, depth| {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
+                if !filter.is_empty() && !name.to_lowercase().contains(&filter) {
+                    return true;
+                }
                 let relative = path.strip_prefix(root).unwrap_or(path);
+                let before = entries.len();
                 if let Some(query) = &query {
                     if name.to_lowercase().contains(query) {
                         entries.push(
@@ -619,19 +628,49 @@ impl Workspaces {
                     entries.push(json!({"name":name,"relativePath":relative,"depth":depth,
                     "type":entry_type(meta),"sizeBytes":if meta.is_dir() { 0 } else { meta.len() }}));
                 }
-                entries.len() + dirs.len() + files.len() < limit && search_bytes > 0
+                let count = entries.len() + dirs.len() + files.len();
+                if paged && (!search || entries.len() > before) && (skip > 0 || count > limit) {
+                    // One match of lookahead distinguishes the last page from
+                    // an incomplete scan. Never increase the walk/read budgets.
+                    if list && meta.is_dir() {
+                        dirs.pop();
+                    } else if list {
+                        files.pop();
+                    } else {
+                        entries.pop();
+                    }
+                    if skip == 0 {
+                        more = true;
+                        return false;
+                    }
+                    skip -= 1;
+                }
+                (paged || count < limit) && search_bytes > 0
             },
         )?;
-        if search {
-            Ok(json!({"matches":entries,"truncated":truncated}))
-        } else if list {
-            Ok(
-                json!({"normalizedPath":root,"totalDirectories":dirs.len(),"totalFiles":files.len(),
-                "directories":dirs,"files":files,"truncated":truncated}),
-            )
-        } else {
-            Ok(json!({"path":root,"entries":entries,"truncated":truncated}))
+        if args.compact {
+            for item in dirs.iter_mut().chain(files.iter_mut()) {
+                item.as_object_mut().unwrap().remove("path");
+            }
+            for item in &mut entries {
+                item.as_object_mut().unwrap().remove(if search { "fullPath" } else { "name" });
+            }
         }
+        let mut data = if search {
+            json!({"matches":entries,"truncated":truncated})
+        } else if list {
+            json!({"normalizedPath":root,"totalDirectories":dirs.len(),"totalFiles":files.len(),
+                "directories":dirs,"files":files,"truncated":truncated})
+        } else {
+            json!({"path":root,"entries":entries,"truncated":truncated})
+        };
+        if args.compact && search {
+            data["path"] = json!(root);
+        }
+        if more {
+            data["nextOffset"] = json!(offset + limit);
+        }
+        Ok(data)
     }
 }
 
@@ -1257,6 +1296,10 @@ struct RemoveArgs {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ListArgs {
+    #[serde(default)]
+    compact: bool,
+    offset: Option<usize>,
+    name_contains: Option<String>,
     path: PathBuf,
     max_depth: Option<i32>,
     max_entries: Option<i32>,

@@ -494,6 +494,13 @@ pub(crate) fn window_list(args: WindowList) -> ToolResult {
     let processes = processes()?;
     let mut entries = Vec::new();
     let mut truncated = false;
+    let query = args
+        .title_contains
+        .as_deref()
+        .unwrap_or_default()
+        .to_lowercase();
+    let offset = args.offset.unwrap_or_default();
+    let mut skip = offset;
     let mut listed = windows()?;
     // Modern Shell hosts can be omitted by EnumWindows even when visible.
     // Their thread windows are filtered by the same class and image checks.
@@ -515,6 +522,15 @@ pub(crate) fn window_list(args: WindowList) -> ToolResult {
         }
         let title = title(window);
         let pid = pid(window);
+        let process = processes.get(&pid).map_or("", String::as_str);
+        if (!query.is_empty() && !title.to_lowercase().contains(&query))
+            || args
+                .process_name
+                .as_ref()
+                .is_some_and(|name| !process.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
         let class = shell::class(window);
         let shell_surface = (visible && !cloaked)
             .then(|| shell::surface(&class, pid))
@@ -523,6 +539,10 @@ pub(crate) fn window_list(args: WindowList) -> ToolResult {
             continue;
         }
         let Ok(rect) = rect(window) else { continue };
+        if skip > 0 {
+            skip -= 1;
+            continue;
+        }
         if entries.len() == max {
             truncated = true;
             break;
@@ -542,9 +562,30 @@ pub(crate) fn window_list(args: WindowList) -> ToolResult {
                 surface.name()
             });
         }
+        if args.compact {
+            entry
+                .as_object_mut()
+                .unwrap()
+                .retain(|k, v| match k.as_str() {
+                    "windowHandleDecimal" => false,
+                    "isVisible" | "isEnabled" => v != true,
+                    "isMinimized" | "isMaximized" | "isCloaked" => v != false,
+                    _ => true,
+                });
+        }
         entries.push(entry);
     }
-    Ok(json!({"windows":entries,"count":entries.len(),"maxWindows":max,"truncated":truncated}))
+    let mut result =
+        json!({"windows":entries,"count":entries.len(),"maxWindows":max,"truncated":truncated});
+    if (args.compact
+        || args.offset.is_some()
+        || args.title_contains.is_some()
+        || args.process_name.is_some())
+        && truncated
+    {
+        result["nextOffset"] = json!(offset + entries.len());
+    }
+    Ok(result)
 }
 
 fn process_list(args: ProcessList) -> ToolResult {
@@ -569,8 +610,10 @@ fn process_list(args: ProcessList) -> ToolResult {
         })
         .collect();
     list.sort_unstable_by_key(|(pid, _)| *pid);
+    let offset = args.offset.unwrap_or_default();
+    let list = list.get(offset..).unwrap_or_default();
     let truncated = list.len() > limit;
-    list.truncate(limit);
+    let list = &list[..limit.min(list.len())];
     let entries: Vec<_> = list.iter().map(|(pid, name)| {
         let window = by_process.get(pid);
         let mut session = 0;
@@ -578,7 +621,16 @@ fn process_list(args: ProcessList) -> ToolResult {
         json!({"processId":pid,"processName":name,"sessionId":known.then_some(session),
             "mainWindowHandle":window.map(|(handle,_)|handle),"mainWindowTitle":window.map(|(_,title)|title)})
     }).collect();
-    Ok(json!({"count":entries.len(),"truncated":truncated,"processes":entries}))
+    let mut result = json!({"count":entries.len(),"truncated":truncated,"processes":entries});
+    if args.compact {
+        for row in result["processes"].as_array_mut().unwrap() {
+            row.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+        }
+    }
+    if truncated && (args.compact || args.offset.is_some()) {
+        result["nextOffset"] = json!(offset + entries.len());
+    }
+    Ok(result)
 }
 
 pub(crate) fn guard_pid(window: HWND, expected: Option<u32>) -> ToolResult<()> {
@@ -759,7 +811,40 @@ fn intersection(a: RECT, b: RECT) -> Option<RECT> {
     (rect.left < rect.right && rect.top < rect.bottom).then_some(rect)
 }
 
+fn window_crop(window: RECT, visible: RECT, args: &Screenshot) -> ToolResult<RECT> {
+    let bad = || ToolError::invalid("Use x,y,width,height inside the visible window rectangle");
+    match (args.x, args.y, args.width, args.height) {
+        (None, None, None, None) => Ok(visible),
+        (Some(x), Some(y), Some(w), Some(h)) if x >= 0 && y >= 0 && w > 0 && h > 0 => {
+            let left = window.left.checked_add(x).ok_or_else(bad)?;
+            let top = window.top.checked_add(y).ok_or_else(bad)?;
+            let r = RECT {
+                left,
+                top,
+                right: left.checked_add(w).ok_or_else(bad)?,
+                bottom: top.checked_add(h).ok_or_else(bad)?,
+            };
+            if intersection(r, visible) != Some(r) {
+                return Err(bad());
+            }
+            Ok(r)
+        }
+        _ => Err(bad()),
+    }
+}
+
 fn screenshot(args: Screenshot) -> ToolResult {
+    let compare = args.compact || args.if_frame_hash.is_some();
+    if args.if_frame_hash.as_ref().is_some_and(|v| {
+        v.len() != 64
+            || !v
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    }) {
+        return Err(ToolError::invalid(
+            "ifFrameHash must be a lowercase SHA-256 frameHash",
+        ));
+    }
     let monitors = monitors()?;
     let screen = virtual_screen(&monitors);
     let window = args.window_handle.as_deref().map(handle).transpose()?;
@@ -791,7 +876,9 @@ fn screenshot(args: Screenshot) -> ToolResult {
         4096,
         "maxHeight",
     )?;
+    let mut original = None;
     let (mode, area) = if let Some(window) = window {
+        guard_pid(window, args.expected_process_id)?;
         if unsafe { IsIconic(window).as_bool() || !IsWindowVisible(window).as_bool() }
             || cloaked(window)
         {
@@ -800,13 +887,17 @@ fn screenshot(args: Screenshot) -> ToolResult {
                 "Window is minimized, hidden, or cloaked",
             ));
         }
-        let area = intersection(rect(window)?, screen).ok_or_else(|| {
+        let outer = rect(window)?;
+        if compare || args.x.is_some() || args.expected_process_id.is_some() {
+            original = Some((window_identity(window)?, outer));
+        }
+        let area = intersection(outer, screen).ok_or_else(|| {
             ToolError::new(
                 "WINDOW_SCREENSHOT_FAILED",
                 "Window is outside the virtual screen",
             )
         })?;
-        ("window", area)
+        ("window", window_crop(outer, area, &args)?)
     } else if let Some(index) = args.monitor_index {
         if [args.x, args.y, args.width, args.height]
             .iter()
@@ -851,7 +942,37 @@ fn screenshot(args: Screenshot) -> ToolResult {
         .min((4_000_000.0 / (f64::from(original_w) * f64::from(original_h))).sqrt());
     let w = ((f64::from(original_w) * scale).floor() as i32).max(1);
     let h = ((f64::from(original_h) * scale).floor() as i32).max(1);
-    let png = capture_png(area, w, h)?;
+    let mut result = json!({"bounds":bounds(area),"originalWidth":original_w,"originalHeight":original_h,
+        "width":w,"height":h,"scaled":w != original_w || h != original_h,"captureMethod":"ScreenBitBlt"});
+    let png = if compare {
+        let context = json!([
+            mode,
+            args.monitor_index,
+            window.map(hex),
+            original.map(|(identity, r)| (identity, bounds(r))),
+            bounds(area),
+            w,
+            h
+        ]);
+        let (hash, png) = conditional_png(area, w, h, &context, args.if_frame_hash.as_deref())?;
+        result["frameHash"] = json!(hash);
+        result["unchanged"] = json!(png.is_none());
+        png
+    } else {
+        Some(capture_png(area, w, h)?)
+    };
+    if let (Some(window), Some((identity, outer))) = (window, original) {
+        if window_identity(window)? != identity
+            || rect(window)? != outer
+            || unsafe { IsIconic(window).as_bool() || !IsWindowVisible(window).as_bool() }
+            || cloaked(window)
+        {
+            return Err(ToolError::new(
+                "WINDOW_GUARD_MISMATCH",
+                "Window changed during capture",
+            ));
+        }
+    }
     #[cfg(feature = "dev-live-preview")]
     if args.preview_pid.is_some() {
         check_preview()?;
@@ -859,24 +980,35 @@ fn screenshot(args: Screenshot) -> ToolResult {
             return Err(ToolError::new("WINDOW_GUARD_MISMATCH", "Window moved"));
         }
     }
-    if png.len() > 6 * 1024 * 1024 {
-        return Err(ToolError::new(
-            "SCREEN_SCREENSHOT_TOO_LARGE",
-            "Lower maxWidth or maxHeight",
-        ));
+    if let Some(png) = png {
+        if png.len() > 6 * 1024 * 1024 {
+            return Err(ToolError::new(
+                "SCREEN_SCREENSHOT_TOO_LARGE",
+                "Lower maxWidth or maxHeight",
+            ));
+        }
+        result["mimeType"] = json!("image/png");
+        result["byteLength"] = json!(png.len());
+        result["sha256"] = json!(sha256(&png));
+        result["pngBase64"] = Value::String(STANDARD.encode(png));
     }
-    let mut result = json!({"bounds":bounds(area),"originalWidth":original_w,"originalHeight":original_h,
-        "width":w,"height":h,"scaled":w != original_w || h != original_h,"captureMethod":"ScreenBitBlt",
-        "mimeType":"image/png","byteLength":png.len(),"sha256":sha256(&png),"pngBase64":STANDARD.encode(png)});
     if let Some(window) = window {
         let pid = pid(window);
         result["windowHandle"] = json!(hex(window));
         result["title"] = json!(title(window));
         result["processId"] = json!(pid);
         result["processName"] = json!(processes()?.get(&pid).map_or("", String::as_str));
-        result["wasMinimized"] = json!(false);
+        if !args.compact {
+            result["wasMinimized"] = json!(false);
+        }
     } else {
         result["captureMode"] = json!(mode);
+        if args.compact {
+            if let Some(i) = args.monitor_index {
+                result["selectedMonitorIndex"] = json!(i);
+            }
+            return Ok(result);
+        }
         result["selectedMonitorIndex"] = json!(args.monitor_index);
         result["virtualScreenBounds"] = bounds(screen);
         result["monitors"] = json!(monitors.iter().enumerate().map(|(index, m)| json!({
@@ -902,6 +1034,98 @@ fn capture_surface(
     window: Option<HWND>,
     render: bool,
 ) -> ToolResult<Vec<u8>> {
+    with_surface(area, width, height, window, render, None, |pixels, _| {
+        Ok(to_rgb(pixels))
+    })
+}
+
+fn to_rgb(pixels: &[u8]) -> Vec<u8> {
+    let mut rgb = vec![0; pixels.len() / 4 * 3];
+    bgra_to_rgb(pixels, &mut rgb);
+    rgb
+}
+
+fn frame_hash(context: &Value, pixels: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(context.to_string());
+    hash.update(pixels);
+    format!("{:x}", hash.finalize())
+}
+
+// Hash the native bitmap before scaling or PNG encoding. Resample that same
+// bitmap (not a second desktop read), so the validator describes the returned frame.
+#[cfg(test)]
+#[test]
+fn compact_native_pixel_and_region_guards() {
+    let mut pixels = vec![0u8; 128 * 64 * 4];
+    let context = json!([0, 0, 128, 64, 8, 4]);
+    let first = frame_hash(&context, &pixels);
+    assert_ne!(first, frame_hash(&json!([1, 0, 128, 64, 8, 4]), &pixels));
+    let i = pixels.len() - 2;
+    pixels[i] = 1;
+    assert_ne!(first, frame_hash(&context, &pixels));
+    let outer = RECT {
+        left: -15,
+        top: 20,
+        right: 100,
+        bottom: 220,
+    };
+    let visible = RECT { left: 0, ..outer };
+    for val in [
+        json!({"x":0,"y":1,"width":5,"height":5}),
+        json!({"x":10}),
+        json!({"x":16,"y":1,"width":2147483647,"height":10}),
+    ] {
+        assert!(window_crop(outer, visible, &parse(val).unwrap()).is_err());
+    }
+    let result = window_crop(
+        outer,
+        visible,
+        &parse(json!({"x":15,"y":2,"width":8,"height":20})).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bounds(result), json!({"x":0,"y":22,"width":8,"height":20}));
+}
+
+fn conditional_png(
+    area: RECT,
+    w: i32,
+    h: i32,
+    context: &Value,
+    previous: Option<&str>,
+) -> ToolResult<(String, Option<Vec<u8>>)> {
+    let (sw, sh) = (area.right - area.left, area.bottom - area.top);
+    if i64::from(sw) * i64::from(sh) > 16_000_000 {
+        return Err(ToolError::invalid(
+            "Frame comparison requires a region up to 16M native pixels",
+        ));
+    }
+    with_surface(area, sw, sh, None, false, None, |pixels, info| {
+        let hash = frame_hash(context, pixels);
+        if previous == Some(hash.as_str()) {
+            return Ok((hash, None));
+        }
+        let rgb = if (sw, sh) == (w, h) {
+            to_rgb(pixels)
+        } else {
+            with_surface(area, w, h, None, false, Some((pixels, info)), |small, _| {
+                Ok(to_rgb(small))
+            })?
+        };
+        Ok((hash, Some(encode_png(&rgb, w, h)?)))
+    })
+}
+
+fn with_surface<T>(
+    area: RECT,
+    width: i32,
+    height: i32,
+    window: Option<HWND>,
+    render: bool,
+    source: Option<(&[u8], &BITMAPINFO)>,
+    consume: impl FnOnce(&[u8], &BITMAPINFO) -> ToolResult<T>,
+) -> ToolResult<T> {
     const CODE: &str = "SCREEN_SCREENSHOT_FAILED";
     struct Screen(HDC, Option<HWND>);
     impl Drop for Screen {
@@ -967,7 +1191,23 @@ fn capture_surface(
             return Err(ToolError::new(CODE, "Cannot select capture bitmap"));
         }
         let _ = SetStretchBltMode(memory.0, HALFTONE);
-        let copied = if render {
+        let copied = if let Some((data, src)) = source {
+            StretchDIBits(
+                memory.0,
+                0,
+                0,
+                width,
+                height,
+                0,
+                0,
+                src.bmiHeader.biWidth,
+                -src.bmiHeader.biHeight,
+                Some(data.as_ptr().cast()),
+                src,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            ) > 0
+        } else if render {
             #[link(name = "user32")]
             unsafe extern "system" {
                 fn PrintWindow(hwnd: HWND, dc: HDC, flags: u32) -> BOOL;
@@ -1004,9 +1244,7 @@ fn capture_surface(
         }
         std::slice::from_raw_parts(bits.cast::<u8>(), (width * height * 4) as usize)
     };
-    let mut rgb = vec![0u8; (width * height * 3) as usize];
-    bgra_to_rgb(bitmap_pixels, &mut rgb);
-    Ok(rgb)
+    consume(bitmap_pixels, &info)
 }
 
 fn bgra_to_rgb(src: &[u8], dst: &mut [u8]) {
@@ -1401,6 +1639,10 @@ pub(crate) struct WindowList {
     pub(crate) include_invisible: bool,
     pub(crate) include_untitled: bool,
     pub(crate) max_windows: Option<i32>,
+    pub(crate) compact: bool,
+    pub(crate) title_contains: Option<String>,
+    pub(crate) process_name: Option<String>,
+    pub(crate) offset: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -1418,6 +1660,10 @@ struct MoveWindow {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Screenshot {
+    #[serde(default)]
+    compact: bool,
+    if_frame_hash: Option<String>,
+    expected_process_id: Option<u32>,
     #[cfg(feature = "dev-live-preview")]
     preview_pid: Option<u32>,
     window_handle: Option<String>,
@@ -1466,6 +1712,9 @@ struct ClipboardArgs {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ProcessList {
+    #[serde(default)]
+    compact: bool,
+    offset: Option<usize>,
     name_contains: Option<String>,
     include_windowless: Option<bool>,
     max_results: Option<i32>,

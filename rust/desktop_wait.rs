@@ -96,6 +96,7 @@ pub(super) fn execute(command: &str, input: Value) -> ToolResult {
                 include_invisible: args.include_invisible.unwrap_or(false),
                 include_untitled: true,
                 max_windows: Some(1000),
+            ..Default::default()
             })?;
             let matched = candidates["windows"]
                 .as_array()
