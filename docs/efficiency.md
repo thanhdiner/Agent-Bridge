@@ -1,5 +1,7 @@
 # Dùng AgentBridge khi cần phản hồi ngắn
 
+[Số đo và điều kiện benchmark](efficiency-results.md)
+
 ## Thứ tự gọi
 
 Ưu tiên lấy trạng thái qua agent_stats, lọc window_list rồi dùng ui_find hoặc wait_for. Chỉ đọc OCR khi ứng dụng không cung cấp chữ qua UIA. Dùng window_screenshot có crop khi cần bố cục, màu hoặc hình. Với thao tác có autoScreenshot, đặt "off" trên bước trung gian. Mặc định cũ vẫn áp dụng nếu không truyền các cờ. Xem [phân trang, compact và tọa độ](compact.md).
@@ -38,6 +40,8 @@ window_list và ui_tree mặc định đọc mới. cacheMs từ 1 đến 3000 c
 {"name":"screen_screenshot","arguments":{"x":20,"y":40,"width":800,"height":450,"ocr":"only"}}
 {"name":"screen_screenshot","arguments":{"x":20,"y":40,"width":800,"height":450,"compact":true,"diff":true}}
 ```
+
+Nếu cần đúng cửa sổ foreground, dùng window_screenshot với windowOnly=true, windowHandle và expectedProcessId. Mã đọc DC của chính HWND, kiểm tra desktop, foreground, PID, hình chữ nhật và chính sách bảo vệ chụp của Windows. Khi DC trả khung toàn đen, thử PrintWindow trên chính HWND với một worker và giới hạn chờ 950 ms. PrintWindow render cả cửa sổ (tối đa 9 triệu pixel) trong RAM, chỉ trả vùng yêu cầu. Khung vẫn đen sẽ bị từ chối. Không chuyển sang chụp desktop khi lỗi. Mặc định windowOnly=false vẫn lấy vùng đang nhìn thấy có thể bị cửa sổ khác che.
 
 grayscale=true tạo PNG xám 8 bit. Giữ PNG màu mặc định nếu màu mang ý nghĩa. ocr="only" chỉ trả chữ và metadata, ocr="both" trả kèm PNG. OCR dùng Windows và ngôn ngữ đã cài tại máy, có thể sai hoặc thiếu chữ. Khi OCR_UNAVAILABLE, dùng UIA hoặc chọn vùng nhỏ hơn. Không gửi dữ liệu sang dịch vụ OCR ngoài.
 

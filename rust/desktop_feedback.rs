@@ -153,6 +153,16 @@ impl Target<'_> {
                 if t.check().ok() != Some(area) {
                     return;
                 }
+                if (width, height) == (w, h) && !black_frame(&src) {
+                    let _ = tx.send(Frame {
+                        width,
+                        height,
+                        rgb: src,
+                        area,
+                        compositor: true,
+                    });
+                    return;
+                }
                 let mut rgb = vec![0; (width * height * 3) as usize];
                 for (y, row) in rgb.chunks_exact_mut(width as usize * 3).enumerate() {
                     let sy = (2 * y + 1) * h as usize / (2 * height as usize);
@@ -176,6 +186,46 @@ impl Target<'_> {
         rx.recv_timeout(Duration::from_millis(950))
             .map_err(|_| unavailable())
     }
+}
+
+// PrintWindow works on the whole HWND. Return only the requested subrectangle.
+pub(super) fn compositor_crop(hwnd: HWND, region: RECT) -> ToolResult<Vec<u8>> {
+    let session = holds::Session::default();
+    let owner = session.owner();
+    let target = Target {
+        hwnd,
+        identity: window_identity(hwnd)?,
+        owner: &owner,
+        caption: None,
+        expiry: u64::MAX,
+    };
+    let outer = target.check()?;
+    let w = outer.right - outer.left;
+    let h = outer.bottom - outer.top;
+    if region.left < 0 || region.top < 0 || region.right > w || region.bottom > h {
+        return Err(ToolError::new(
+            "WINDOW_GUARD_MISMATCH",
+            "Window changed before render",
+        ));
+    }
+    let frame = target.render_window(outer, w, h)?;
+    let mut pixels = Vec::with_capacity(
+        ((region.right - region.left) * (region.bottom - region.top) * 4) as usize,
+    );
+    for y in region.top..region.bottom {
+        let row =
+            &frame.rgb[((y * w + region.left) * 3) as usize..((y * w + region.right) * 3) as usize];
+        for c in row.chunks_exact(3) {
+            pixels.extend_from_slice(&[c[2], c[1], c[0], 0]);
+        }
+    }
+    if black_frame(&pixels) || target.check()? != outer {
+        return Err(ToolError::new(
+            "WINDOW_CAPTURE_UNAVAILABLE",
+            "No usable window frame",
+        ));
+    }
+    Ok(pixels)
 }
 
 fn black_frame(rgb: &[u8]) -> bool {

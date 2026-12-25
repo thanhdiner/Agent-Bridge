@@ -202,6 +202,11 @@ impl Tool {
                         _ => "Omit empty fields.",
                     });
                 }
+                ("window_screenshot", "windowOnly") => {
+                    property["description"] = json!(
+                        "Foreground HWND only, requires expectedProcessId. DC or PrintWindow; no desktop fallback."
+                    )
+                }
                 ("screen_screenshot" | "window_screenshot", "ocr") => {
                     property["enum"] = json!(["only", "both"]);
                     property["description"] = json!(
@@ -772,7 +777,7 @@ pub static TOOLS: &[Tool] = &[
         "WindowScreenshotCommand",
         DesktopRead,
         "Visible pixels incl. occlusion. Crop x,y,width,height relative to window origin. Max 1920x1080 by default.",
-        "windowHandle:s maxWidth:i? maxHeight:i? x:i? y:i? width:i? height:i? expectedProcessId:i? compact:b? ifFrameHash:s? grayscale:b? ocr:s? diff:b? previousTiles:s?"
+        "windowHandle:s windowOnly:b? maxWidth:i? maxHeight:i? x:i? y:i? width:i? height:i? expectedProcessId:i? compact:b? ifFrameHash:s? grayscale:b? ocr:s? diff:b? previousTiles:s?"
     ),
     tool!(
         "screen_click",

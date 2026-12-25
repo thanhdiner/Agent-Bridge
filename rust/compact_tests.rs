@@ -409,3 +409,55 @@ async fn efficiency_round_trip() {
         eprintln!("round={mode} p50={:?} (us,bytes,unchanged)", rounds[2]);
     }
 }
+
+#[tokio::test]
+#[ignore = "Reads foreground only, never changes focus"]
+async fn efficiency_window_dc() {
+    desktop::enable_physical_coordinates();
+    let a = Arc::new(Agent::new(Workspaces::new(vec![]).unwrap(), true));
+    let list = read(&a, "window_list", json!({})).await.unwrap();
+    let w = list["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["isForeground"] == true)
+        .unwrap();
+    let mut args = json!({"windowHandle":w["windowHandle"],"x":24,"y":40,"width":320,"height":160,"windowOnly":true});
+    assert!(read(&a, "window_screenshot", args.clone()).await.is_err());
+    args["expectedProcessId"] = json!(0);
+    assert!(read(&a, "window_screenshot", args.clone()).await.is_err());
+    args["expectedProcessId"] = w["processId"].clone();
+    for strict in [false, true] {
+        args["windowOnly"] = json!(strict);
+        let mut times = vec![];
+        for _ in 0..5 {
+            let t = Instant::now();
+            let data = read(&a, "window_screenshot", args.clone()).await.unwrap();
+            if strict {
+                assert!(matches!(
+                    data["captureMethod"].as_str(),
+                    Some("WindowDC" | "PrintWindow")
+                ));
+            } else {
+                assert_eq!(data["captureMethod"], "ScreenBitBlt");
+            }
+            if times.is_empty() {
+                eprintln!("capture method {}", data["captureMethod"]);
+            }
+            assert_eq!(data["bounds"]["width"], 320);
+            let bytes = serde_json::to_vec(&crate::shared::success(data))
+                .unwrap()
+                .len();
+            times.push((t.elapsed().as_micros(), bytes));
+        }
+        times.sort();
+        eprintln!("windowOnly={strict} p50 (us,bytes) {:?}", times[2]);
+    }
+    args["compact"] = json!(true);
+    let data = read(&a, "window_screenshot", args).await.unwrap();
+    assert!(matches!(
+        data["captureMethod"].as_str(),
+        Some("WindowDC" | "PrintWindow")
+    ));
+    assert!(data["frameHash"].is_string());
+}

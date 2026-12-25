@@ -873,6 +873,22 @@ fn window_crop(window: RECT, visible: RECT, args: &Screenshot) -> ToolResult<REC
     }
 }
 
+fn window_only_guard(hwnd: HWND, expected: Option<u32>) -> ToolResult<()> {
+    if expected.is_none() {
+        return Err(ToolError::invalid("windowOnly requires expectedProcessId"));
+    }
+    guard_pid(hwnd, expected)?;
+    shell::require_input_desktop(&[hwnd])?;
+    require_foreground(hwnd)?;
+    let mut affinity = 0;
+    if unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) }.is_err() || affinity != 0 {
+        return Err(ToolError::new(
+            "WINDOW_CAPTURE_PROTECTED",
+            "Window capture not permitted",
+        ));
+    }
+    Ok(())
+}
 fn screenshot(args: Screenshot) -> ToolResult {
     let compare =
         args.compact || args.if_frame_hash.is_some() || args.diff || args.previous_tiles.is_some();
@@ -989,6 +1005,24 @@ fn screenshot(args: Screenshot) -> ToolResult {
             }
         }
     };
+    let (source, dc) = if args.window_only {
+        let hwnd = window.ok_or_else(|| ToolError::invalid("windowOnly requires windowHandle"))?;
+        window_only_guard(hwnd, args.expected_process_id)?;
+        let outer = original
+            .ok_or_else(|| ToolError::invalid("Missing identity"))?
+            .1;
+        (
+            RECT {
+                left: area.left - outer.left,
+                top: area.top - outer.top,
+                right: area.right - outer.left,
+                bottom: area.bottom - outer.top,
+            },
+            Some(hwnd),
+        )
+    } else {
+        (area, None)
+    };
     let original_w = area.right - area.left;
     let original_h = area.bottom - area.top;
     let scale = 1.0_f64
@@ -999,7 +1033,10 @@ fn screenshot(args: Screenshot) -> ToolResult {
     let h = ((f64::from(original_h) * scale).floor() as i32).max(1);
     let mut result = json!({"bounds":bounds(area),"originalWidth":original_w,"originalHeight":original_h,
         "width":w,"height":h,"scaled":w != original_w || h != original_h,"captureMethod":"ScreenBitBlt"});
-    let png = if compare {
+    if dc.is_some() {
+        result["captureMethod"] = json!("WindowDC");
+    }
+    let png = if compare || dc.is_some() {
         let context = json!([
             mode,
             args.monitor_index,
@@ -1008,26 +1045,26 @@ fn screenshot(args: Screenshot) -> ToolResult {
             bounds(area),
             w,
             h,
+            args.window_only,
             args.grayscale,
             args.ocr,
             args.diff || args.previous_tiles.is_some()
         ]);
-        let (hash, png) = conditional_png(area, w, h, &context, &args, &mut result)?;
-        result["unchanged"] = json!(args.if_frame_hash.as_ref() == Some(&hash));
-        result["frameHash"] = json!(hash);
+        let (hash, png) = conditional_png(source, dc, w, h, &context, &args, &mut result)?;
+        if compare {
+            result["unchanged"] = json!(args.if_frame_hash.as_ref() == Some(&hash));
+            result["frameHash"] = json!(hash);
+        }
         png
     } else if args.grayscale || args.ocr.is_some() {
-        output::render(
-            capture_rgb(area, w, h, None)?,
-            w,
-            h,
-            &args,
-            &Value::Null,
-            &mut result,
-        )?
+        let rgb = capture_rgb(source, w, h, None)?;
+        output::render(rgb, w, h, &args, &Value::Null, &mut result)?
     } else {
         Some(capture_png(area, w, h)?)
     };
+    if let Some(hwnd) = dc {
+        window_only_guard(hwnd, args.expected_process_id)?;
+    }
     if let (Some(window), Some((identity, outer))) = (window, original) {
         if window_identity(window)? != identity
             || rect(window)? != outer
@@ -1157,6 +1194,7 @@ fn compact_native_pixel_and_region_guards() {
 
 fn conditional_png(
     area: RECT,
+    dc: Option<HWND>,
     w: i32,
     h: i32,
     context: &Value,
@@ -1169,8 +1207,27 @@ fn conditional_png(
             "Frame comparison requires a region up to 16M native pixels",
         ));
     }
-    with_surface(area, sw, sh, None, false, None, |pixels, info| {
-        let hash = frame_hash(context, pixels);
+    with_surface(area, sw, sh, dc, false, None, |pixels, info| {
+        let fallback;
+        let pixels = if let Some(hwnd) = dc
+            && pixels.chunks_exact(4).all(|c| c[..3] == [0, 0, 0])
+        {
+            window_only_guard(hwnd, args.expected_process_id)?;
+            fallback = feedback::compositor_crop(hwnd, area)?;
+            result["captureMethod"] = json!("PrintWindow");
+            fallback.as_slice()
+        } else {
+            pixels
+        };
+        let hash = if args.compact
+            || args.diff
+            || args.if_frame_hash.is_some()
+            || args.previous_tiles.is_some()
+        {
+            frame_hash(context, pixels)
+        } else {
+            String::new()
+        };
         if args.if_frame_hash.as_deref() == Some(hash.as_str()) {
             return Ok((hash, None));
         }
@@ -1286,10 +1343,7 @@ fn with_surface<T>(
                 PW_RENDERFULLCONTENT,
             )
             .as_bool()
-        } else if window.is_none()
-            && width == area.right - area.left
-            && height == area.bottom - area.top
-        {
+        } else if width == area.right - area.left && height == area.bottom - area.top {
             BitBlt(
                 memory.0,
                 0,
@@ -1299,7 +1353,11 @@ fn with_surface<T>(
                 Some(screen.0),
                 area.left,
                 area.top,
-                SRCCOPY | CAPTUREBLT,
+                if window.is_some() {
+                    SRCCOPY
+                } else {
+                    SRCCOPY | CAPTUREBLT
+                },
             )
             .is_ok()
         } else {
@@ -1744,6 +1802,8 @@ struct MoveWindow {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Screenshot {
+    #[serde(default)]
+    window_only: bool,
     #[serde(default)]
     grayscale: bool,
     #[serde(default)]
