@@ -79,6 +79,8 @@ const DESKTOP_ONLY: &[&str] = &[
     "screen_right_click",
     "window_click",
     "screen_scroll",
+    "session_begin",
+    "session_end",
     "mouse_move",
     "ui_tree",
     "ui_find",
@@ -856,7 +858,7 @@ impl ServerHandler for Bridge {
                         "deviceId".into(),
                         json!({"type":"string"}),
                     );
-                if tool.access==Access::DesktopWrite {
+                if tool.access==Access::DesktopWrite && !matches!(tool.name,"session_begin"|"session_end") {
                     schema["properties"]["inputSession"]=json!({"type":"string","format":"uuid","description":"Reuse first down token on this device."});
                     if tool.hold() && !matches!(tool.name,"mouse_down"|"key_down"){
                         schema["required"].as_array_mut().unwrap().push(json!("inputSession"));
@@ -1403,6 +1405,10 @@ impl Bridge {
         }
         // HTTP is stateless. The capability separates concurrent clients even
         // when they share an OAuth subject. Only a digest travels to the agent.
+        let restoring = matches!(tool.name,"session_begin"|"session_end") || args.contains_key("uiSession");
+        if restoring && (args.contains_key("inputSession") || !claims.allows(scope_for(Access::DesktopRead))) {
+            return Ok(error("FORBIDDEN","UI sessions need desktop read/write and cannot mix held input.").into());
+        }
         let input = if tool.access == Access::DesktopWrite {
             match args.remove("inputSession") {
                 Some(value) => match value.as_str().and_then(|v| Uuid::parse_str(v).ok()) {
@@ -1422,6 +1428,7 @@ impl Bridge {
             return Ok(CallToolResult::structured_error(json!(failure)).into());
         }
         let capture_candidate = crate::desktop::feedback::supported(tool.command)
+            && (!restoring || args.contains_key("autoScreenshot"))
             && args.get("autoScreenshot").is_none_or(|v| v != "off")
             && (args.contains_key("autoScreenshot")
                 || !args.contains_key("expectedHitWindowHandle"));
@@ -1459,6 +1466,12 @@ impl Bridge {
             )
             .into());
         };
+        let session_read = if restoring {
+            let Some(read) = self.dispatch_authorization(&owner, &id, Access::DesktopRead, true) else {
+                return Ok(error("FORBIDDEN", "UI sessions require desktop read access.").into());
+            };
+            Some(read)
+        } else { None };
         let actual_access=self.0.store.lock().unwrap().access(&owner,&id);
         if actual_access.is_some_and(|a|trust::policy(&owner,&id,claims,&a).is_some_and(|p|p.permits(tool.name))) {
             trust::audit(&owner,&id,tool.name,"owner_trusted");
@@ -1470,6 +1483,9 @@ impl Bridge {
         let expiry = claims.exp;
         let authorize: Box<dyn Fn() -> bool + Send> = Box::new(move || {
             authorize()
+                && session_read.as_ref().is_none_or(|read| read()
+                    && expiry > jsonwebtoken::get_current_timestamp()
+                    && live.as_ref().is_none_or(|valid| valid()))
                 && (!extended
                     || (expiry > jsonwebtoken::get_current_timestamp()
                         && live.as_ref().is_none_or(|valid| valid())
@@ -1543,6 +1559,11 @@ impl Bridge {
                 crate::tools::sha256(json!([owner, id, token.to_string()]).to_string().as_bytes());
             args.insert("inputOwner".into(), json!(digest));
             args.insert("inputExpiry".into(), json!(claims.exp));
+        }
+        if restoring {
+            let key = crate::tools::sha256(json!(["ui-restore",owner,id,claims.capture_session]).to_string().as_bytes());
+            args.insert("inputOwner".into(),json!(key));
+            args.insert("inputExpiry".into(),json!(claims.exp));
         }
         args.insert("commandType".into(), json!(tool.command));
         args.insert("deviceId".into(), json!(&id));
@@ -2383,7 +2404,7 @@ mod tests {
             include_str!("../tests/rust-shared-baseline.txt")
                 .lines()
                 .collect();
-        assert_eq!(baseline.len(), 191);
+        assert_eq!(baseline.len(), 193);
         assert_eq!(
             tools.len(),
             87,
@@ -2420,7 +2441,7 @@ mod tests {
             .filter_map(|tool| tool["name"].as_str())
             .collect();
         assert_eq!(actual, baseline);
-        eprintln!("Shared tools/list definitions matched 191 baseline names");
+        eprintln!("Shared tools/list definitions matched 193 baseline names");
 
         for (tool, args) in [
             ("chrome-devtools.list_pages", json!({})),
@@ -2514,6 +2535,29 @@ mod tests {
         assert_ne!(owners[0], owners[1]);
         assert_eq!(owners[0], owners[2]);
         assert_eq!(tokens[0], tokens[2]);
+        let ui = Uuid::new_v4().to_string();
+        let mut keys = vec![];
+        for (name,args) in [
+            ("session_begin", json!({"deviceId":id})),
+            ("window_focus", json!({"deviceId":id,"windowHandle":"0x123","uiSession":ui})),
+            ("session_end", json!({"deviceId":id,"uiSession":ui,"restore":"partial","parts":["focus"]})),
+        ] {
+            assert!(listed(&catalog, name).is_some());
+            let (reply,dispatch) = tokio::join!(mcp.call(name,args),async {
+                let frame = next(&mut socket).await?;
+                let cmd = &frame["arguments"][0];
+                keys.push(cmd["inputOwner"].as_str().unwrap().to_owned());
+                assert!(cmd["inputExpiry"].is_number());
+                assert!(cmd.get("captureExpiry").is_none());
+                if name != "session_begin" { assert_eq!(cmd["uiSession"],ui); }
+                send(&mut socket,json!({"type":1,"target":"SubmitResult","arguments":[{"commandId":cmd["commandId"],"success":true,"data":{"uiSession":ui}}]})).await
+            });
+            dispatch?;
+            assert_eq!(reply?["structuredContent"]["uiSession"],ui);
+        }
+        assert!(keys.iter().all(|k| k == &keys[0] && !owners.contains(k)));
+        let mixed = json!({"deviceId":id,"windowHandle":"0x123","inputSession":tokens[0],"uiSession":ui});
+        assert_eq!(mcp.call("window_focus",mixed).await?["structuredContent"]["code"],"FORBIDDEN");
         Ok(())
     }
 
@@ -2791,10 +2835,10 @@ mod tests {
         let marker = dir.join(format!("{id}.owner-dev"));
         std::fs::write(dir.join(format!("{id}.desktop-only")), "")?;
         std::fs::write(&marker, "wrong")?;
-        assert_eq!(owner.list().await?["tools"].as_array().unwrap().len(), 27);
+        assert_eq!(owner.list().await?["tools"].as_array().unwrap().len(), 29);
         std::fs::write(&marker, &id)?;
         let catalog = owner.list().await?;
-        assert_eq!(catalog["tools"].as_array().unwrap().len(), 52);
+        assert_eq!(catalog["tools"].as_array().unwrap().len(), 54);
         for name in DESKTOP_ONLY.iter().chain(OWNER_DEV) {
             assert!(listed(&catalog, name).is_some(), "{name}");
         }
@@ -2876,7 +2920,7 @@ mod tests {
         assert!(listed(&mcp.list().await?, "fetch-mcp.fetch").is_some());
         std::fs::write(&marker, "")?;
         let catalog = mcp.list().await?;
-        assert_eq!(DESKTOP_ONLY.len(), 27);
+        assert_eq!(DESKTOP_ONLY.len(), 29);
         for name in [
             "screen_click",
             "screen_right_click",

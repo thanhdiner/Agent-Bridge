@@ -229,7 +229,7 @@ impl Lab {
         let dev = p.scope.contains("files:write");
         let batch = dev && cfg!(feature = "dev-execution")
             && self.service.path.with_file_name("execution.dev").is_file();
-        let expected = if batch { 53 } else if dev { 52 } else { 27 };
+        let expected = if batch { 55 } else if dev { 54 } else { 29 };
         assert!(page.contains(&format!("{expected} công cụ")));
         assert_eq!(page.contains("PowerShell"), dev);
         assert_eq!(page.contains("execute"), batch);
@@ -387,7 +387,7 @@ async fn owner_dev_pin_requires_new_consent() -> Result<()> {
         .await?;
     let old_access = rotated["access_token"].as_str().unwrap();
     let list: Value = lab.list(old_access).send().await?.json().await?;
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 27);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 29);
     let denied: Value = lab
         .rpc(
             "/pin/mcp",
@@ -412,19 +412,19 @@ async fn owner_dev_pin_requires_new_consent() -> Result<()> {
     let a = fresh["access_token"].as_str().unwrap();
     let list: Value = lab.list(a).send().await?.json().await?;
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 52);
+    assert_eq!(tools.len(), 54);
     #[cfg(feature = "dev-execution")]
     {
         fs::write(s.path.with_file_name("execution.dev"), "")?;
         let expanded: Value = lab.list(a).send().await?.json().await?;
         let catalog = expanded["result"]["tools"].as_array().unwrap();
-        assert_eq!(catalog.len(), 53);
-        assert_eq!(&catalog[..52], tools.as_slice());
-        assert_eq!(catalog[52]["name"], "execute");
-        assert_eq!(catalog[52]["inputSchema"]["required"], json!(["steps"]));
-        assert_eq!(catalog[52]["annotations"]["destructiveHint"], true);
+        assert_eq!(catalog.len(), 55);
+        assert_eq!(&catalog[..54], tools.as_slice());
+        assert_eq!(catalog[54]["name"], "execute");
+        assert_eq!(catalog[54]["inputSchema"]["required"], json!(["steps"]));
+        assert_eq!(catalog[54]["annotations"]["destructiveHint"], true);
         let old: Value = lab.list(old_access).send().await?.json().await?;
-        assert_eq!(old["result"]["tools"].as_array().unwrap().len(), 27);
+        assert_eq!(old["result"]["tools"].as_array().unwrap().len(), 29);
     }
     for name in OWNER_DEV {
         assert!(tools.iter().any(|t| t["name"] == *name));
@@ -443,7 +443,7 @@ async fn owner_dev_pin_requires_new_consent() -> Result<()> {
     assert_eq!(denied["result"]["structuredContent"]["code"], "FORBIDDEN");
     fs::remove_file(marker)?;
     let list: Value = lab.list(a).send().await?.json().await?;
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 27);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 29);
     Ok(())
 }
 
@@ -507,7 +507,7 @@ async fn refresh_restart_replay_and_catalog() -> Result<()> {
     );
     let list: Value = lab.list(a).send().await?.error_for_status()?.json().await?;
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 27);
+    assert_eq!(tools.len(), 29);
     assert_eq!(
         tools
             .iter()
@@ -1022,7 +1022,7 @@ async fn standalone_pin_clients_without_oidc() -> Result<()> {
         let list: Value = lab.list(a).send().await?.json().await?;
         assert_eq!(
             list["result"]["tools"].as_array().unwrap().len(),
-            if dev { 52 } else { 27 }
+            if dev { 54 } else { 29 }
         );
         let restarted = Service::open(
             lab.service.gateway.clone(),

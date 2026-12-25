@@ -159,6 +159,8 @@ screen_right_click
 screen_screenshot
 screen_scroll
 sequential-thinking.sequentialthinking
+session_begin
+session_end
 ui_click
 ui_expand_collapse
 ui_find

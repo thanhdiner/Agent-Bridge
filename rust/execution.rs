@@ -51,7 +51,7 @@ pub fn definition(shared: bool) -> Tool {
         "requestConfirmation":{"type":"boolean","description":"PS launch, clipboard, fs_copy/move/delete/rmdir: client approval or explicit owner trust for execute + every tool/probe. Flag alone grants nothing."},
         "timeoutMs":{"type":"integer","minimum":1,"maximum":120000,"default":30000},
         "steps":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["id","tool"],"properties":{
-            "id":{"type":"string","pattern":"^[a-zA-Z0-9_-]{1,48}$"},"tool":{"type":"string"},"args":{"type":"object","description":"Use {\"$ref\":\"earlierId/path\"} for a previous result."},
+            "id":{"type":"string","pattern":"^[a-zA-Z0-9_-]{1,48}$"},"tool":{"type":"string"},"args":{"type":"object","description":"UI sessions require separate calls. Use {\"$ref\":\"earlierId/path\"} for a previous result."},
             "timeoutMs":{"type":"integer","minimum":1,"maximum":60000,"default":10000},
             "parallel":{"type":"boolean","description":"Up to 4 adjacent independent reads. No refs, when, waits, input, writes or clipboard."},
             "when":{"type":"object","additionalProperties":false,"required":["ref","equals"],"properties":{"ref":{"type":"string"},"equals":{},"not":{"type":"boolean"}}},
@@ -170,6 +170,9 @@ fn input(name: &str) -> bool {
         .any(|t| t.name == name && t.access == Access::DesktopWrite)
 }
 fn check(name: &str, args: &Args) -> Result<()> {
+    if matches!(name, "session_begin" | "session_end") || args.contains_key("uiSession") {
+        return Err(invalid("Use UI sessions on individual calls outside execute"));
+    }
     if !crate::shared::preset_allows(name, true) {
         return Err(err("UNKNOWN_TOOL", "Expected a native preset tool"));
     }

@@ -1,5 +1,8 @@
 use std::{ffi::c_void, mem::size_of, time::Duration};
 
+#[path = "desktop_sessions.rs"]
+pub(crate) mod sessions;
+
 #[path = "desktop_feedback.rs"]
 pub(crate) mod feedback;
 

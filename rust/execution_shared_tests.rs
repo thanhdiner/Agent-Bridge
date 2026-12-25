@@ -24,14 +24,14 @@ async fn execution_preset_scope_and_cleanup() -> Result<()> {
     let marker = dir.join(format!("{id}.owner-dev"));
     std::fs::write(&marker, &id)?;
     let before = owner.list().await?;
-    assert_eq!(before["tools"].as_array().unwrap().len(), 52);
+    assert_eq!(before["tools"].as_array().unwrap().len(), 54);
     assert_eq!(
         owner.call(NAME, json!({})).await?["structuredContent"]["code"],
         "FORBIDDEN"
     );
     std::fs::write(dir.join("execution.dev"), "")?;
     let catalog = owner.list().await?;
-    assert_eq!(catalog["tools"].as_array().unwrap().len(), 53);
+    assert_eq!(catalog["tools"].as_array().unwrap().len(), 55);
     for name in DESKTOP_ONLY.iter().chain(OWNER_DEV) {
         assert_eq!(listed(&catalog, name), listed(&before, name), "{name}");
     }
@@ -201,7 +201,7 @@ impl Lab {
             Ok::<_, anyhow::Error>(())
         })
         .await??;
-        assert_eq!(owner.list().await?["tools"].as_array().unwrap().len(), 52);
+        assert_eq!(owner.list().await?["tools"].as_array().unwrap().len(), 54);
         std::fs::write(dir.join("execution.dev"), "")?;
         counts();
         Ok(Self {

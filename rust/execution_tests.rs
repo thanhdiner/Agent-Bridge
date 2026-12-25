@@ -277,7 +277,13 @@ fn preset_confirmation_matches_single_tool_policy() {
         .iter()
         .filter(|t| crate::shared::preset_allows(t.name, true))
     {
-        assert!(check(t.name, &Args::new()).is_ok());
+        let control = matches!(t.name, "session_begin" | "session_end");
+        assert_eq!(check(t.name, &Args::new()).is_err(), control, "{}", t.name);
+        if desktop::sessions::tracked(t.name) {
+            let mut args = Args::new();
+            args.insert("uiSession".into(), json!("foreign"));
+            assert!(check(t.name, &args).is_err());
+        }
         assert_eq!(
             approval::required(t.name),
             t.description.contains("Ask the user"),

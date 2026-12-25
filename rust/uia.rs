@@ -1,5 +1,8 @@
 use std::time::{Duration, Instant};
 
+#[path = "uia_session.rs"]
+pub(crate) mod session;
+
 #[path = "uia_actions.rs"]
 mod actions;
 

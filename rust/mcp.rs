@@ -133,6 +133,7 @@ pub async fn run(agent: Arc<Agent>, external: Arc<external::Host>) -> Result<()>
         r=tokio::signal::ctrl_c()=>r.map_err(Into::into),
     };
     agent.input.cancel();
+    agent.sessions.shutdown();
     result
 }
 

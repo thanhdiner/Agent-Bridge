@@ -1,0 +1,25 @@
+# Phiên kiểm tra UI trên Windows
+
+Phiên dành cho thao tác kiểm tra ngắn. Gọi từng tool riêng, cùng thiết bị và cùng phiên xác thực. Shared cần cả quyền đọc và điều khiển desktop. Các guard hiện có vẫn áp dụng. Mỗi Agent chỉ nhận một phiên UI đang hoạt động. Không dùng chung với `inputSession` giữ phím/chuột hoặc trong `execute`.
+
+## Ví dụ
+
+1. Gọi `session_begin` với `{"timeoutMs":30000,"maxSteps":8}`. Lưu trường `uiSession` (UUID). Kết quả còn có foreground (windowHandle, processId), cursor [x,y], nativeMenu, popupCount, selectedTabs và giới hạn áp dụng. null nghĩa là không đo được.
+2. Gọi `window_focus` với `{"windowHandle":"0x1234","uiSession":"<UUID>"}`. Dùng HWND thật từ danh sách cửa sổ. Dùng `ui_find` để xác định nút, sau đó gọi `screen_click` với `{"uiSession":"<UUID>","expectedForegroundWindowHandle":"0x1234","expectedProcessId":123,"x":100,"y":200}` sau khi thay đúng PID và tọa độ. Kiểm tra menu bằng `ui_find`.
+3. Trong finally gọi `session_end` với `{"uiSession":"<UUID>","restore":"full"}`. Xem skipped, drift, unverified trước khi kết luận.
+
+Các lệnh nhận `uiSession` tùy chọn gồm `window_focus`, `mouse_move`, `screen_click`, `screen_double_click`, `screen_right_click`, `window_click`, `ui_click`, `ui_hotkey`. Khi gắn ID, mặc định không chụp ảnh. Chỉ yêu cầu autoScreenshot nếu cần và được cấp quyền. Không cần gắn ID vào lệnh đọc. Thao tác ngoài phiên có thể khiến agent ngừng khôi phục để bảo vệ người đang dùng máy.
+
+## Giới hạn và kết quả
+
+- timeoutMs từ 5.000 đến 60.000, mặc định 30.000. Tính từ snapshot, không gia hạn. Agent trên Windows tự chạy full khi hết hạn dù client ngắt. Nếu thao tác đang chạy, chờ thao tác đó xong. Nếu chính tiến trình Agent bị kill hoặc máy mất điện, dữ liệu RAM mất và không thể khôi phục.
+- maxSteps từ 1 đến 64, mặc định 32. Lệnh đã bắt đầu có thể chiếm một bước kể cả khi báo lỗi vì UI có thể đã đổi. Vượt mức bị từ chối trước khi thao tác.
+- full (mặc định) duyệt ngược lịch sử. Esc chỉ khi nhận diện popup mới còn khớp với trạng thái đã ghi. Khôi phục tab qua UI Automation SelectionItem khi xác định duy nhất tab gốc. Kiểm tra lại cửa sổ, focus, chuột và metadata. Có thể bỏ qua khi đầu vào đổi, đang giữ phím hoặc cửa sổ mất. Không tự mở lại popup có sẵn đã bị đóng.
+- `{"uiSession":"<UUID>","restore":"partial","parts":["popups","cursor"]}` chỉ áp dụng các phần chỉ định. parts là tập con khác rỗng, không lặp của popups, tabs, focus, cursor. drift vẫn so với trạng thái ban đầu, kể cả phần chủ động giữ lại.
+- `{"uiSession":"<UUID>","restore":"none"}` kết thúc và giữ nguyên UI, kept=true, không đo lại. Không truyền parts cho none/full.
+- steps đếm thao tác đã theo dõi. restored liệt kê thao tác khôi phục đã gửi, skipped cho biết phần bỏ qua, drift cho biết khác biệt đo được, unverified báo nguồn không đọc được. Không suy luận từ drift rỗng rằng mọi trạng thái riêng trong ứng dụng đều giống hệt.
+- Snapshot và lịch sử nằm trong RAM. Chỉ lưu định danh cửa sổ/tab/menu, dấu thời gian input, tọa độ và băm tiêu đề. Khi tên hội thoại hiện trên tiêu đề, thay đổi được báo qua titleOrConversation. Không tự chọn lại hội thoại không có định danh tab UIA. Menu vẽ riêng hoặc xuất hiện chậm có thể không được nhận diện. Không hoàn tác nội dung, gửi tin, đổi model, clipboard, file hay tác dụng phụ của phím tắt. Không ghi nhật ký phiên xuống đĩa. Audit quyền sẵn có vẫn áp dụng.
+
+## Kiểm thử trực tiếp
+
+Mở hội thoại Antigravity đang rảnh, để menu đóng, đặt AB_TEST_AGY_HWND và AB_TEST_AGY_PID đúng cửa sổ. Giữ chuột và phím rảnh. Chạy `cargo test --locked --features dev-execution --bin agentbridge antigravity_menu -- --ignored --test-threads=1 --nocapture`. Bốn ca kiểm tra nút chọn model và nhãn View Usage qua UIA. Ca none/partial chỉ dọn desktop sau khi đã xác minh trạng thái giữ lại. Ca timeout ngắt định danh client và chờ timer 9 giây. Các ca này không chọn model khác hoặc gửi tin.

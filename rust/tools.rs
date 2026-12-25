@@ -223,6 +223,26 @@ impl Tool {
             .as_array()
             .expect("schema required array")
         {
+        if desktop::sessions::tracked(self.name) || self.name == "session_end" {
+            properties.insert("uiSession".into(), json!({"type":"string","format":"uuid","description":"ID from session_begin. Track this action for restoration. Outside execute only. No default screenshot."}));
+        }
+        if self.name == "session_begin" {
+            properties.insert(
+                "timeoutMs".into(),
+                json!({"type":"integer","minimum":5000,"maximum":60000,"default":30000}),
+            );
+            properties.insert(
+                "maxSteps".into(),
+                json!({"type":"integer","minimum":1,"maximum":64,"default":32}),
+            );
+        }
+        if self.name == "session_end" {
+            properties.insert(
+                "restore".into(),
+                json!({"type":"string","enum":["full","none","partial"],"default":"full"}),
+            );
+            properties.insert("parts".into(),json!({"type":"array","minItems":1,"maxItems":4,"uniqueItems":true,"items":{"enum":["popups","tabs","focus","cursor"],"type":"string"}}));
+        }
             let key = required.as_str().expect("required field name");
             if !args.contains_key(key) {
                 return Err(ToolError::invalid(format!("Missing {key}")));
@@ -737,6 +757,20 @@ pub static TOOLS: &[Tool] = &[
         "button:button?"
     ),
     tool!(
+        "session_begin",
+        "DesktopSessionBeginCommand",
+        DesktopWrite,
+        "Begin one RAM-only UI session. Pass returned uiSession to each tracked action. Absolute timeout auto-restores. No screenshots.",
+        "timeoutMs:i? maxSteps:i?"
+    ),
+    tool!(
+        "session_end",
+        "DesktopSessionEndCommand",
+        DesktopWrite,
+        "End uiSession. full=guarded reverse UI cleanup, none=keep, partial=only parts. Check drift and skipped. No content undo.",
+        "uiSession:s restore:s? parts:strings?"
+    ),
+    tool!(
         "key_down",
         "KeyDownCommand",
         DesktopWrite,
@@ -996,6 +1030,7 @@ impl Agent {
             external: None,
             external_allowlist: None,
             browser_workflows: tokio::sync::Mutex::new(()),
+    pub(crate) sessions: desktop::sessions::Sessions,
         }
     }
 
@@ -1015,6 +1050,7 @@ impl Agent {
 
     pub(crate) fn enable_fixed_drives(&mut self, cache: std::path::PathBuf) {
         self.workspaces.enable_fixed_drives(cache);
+            sessions: Default::default(),
     }
 
     pub(crate) fn use_setup_workspace(&mut self, path: std::path::PathBuf) -> anyhow::Result<()> {
@@ -1195,47 +1231,71 @@ impl Agent {
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _guard = guard;
-            if desktop::feedback::supported(tool.command)
-                && (capture_expiry.is_some() || args.get("autoScreenshot").is_some())
-            {
-                return desktop::feedback::execute(
-                    tool.command,
-                    args,
-                    &owner,
-                    &agent.capture,
-                    capture_expiry,
-                );
+            let mut args = args;
+            if matches!(tool.name, "session_begin" | "session_end") {
+                return agent.sessions.control(tool.name, &args, &owner);
             }
-            let legacy = if matches!(
-                tool.command,
-                "ScreenClickCommand"
-                    | "WindowClickCommand"
-                    | "ScreenMouseMoveCommand"
-                    | "ScreenScrollCommand"
-                    | "ScreenDragCommand"
-                    | "WindowDragCommand"
-                    | "UiPressKeyCommand"
-                    | "UiTypeTextCommand"
-                    | "UiClickCommand"
-                    | "UiSetValueCommand"
-                    | "FileDialogSetPathCommand"
-            ) {
-                Some(desktop::holds::legacy(&owner, tool.command, &args)?)
+            let tag = if desktop::sessions::tracked(tool.name) {
+                args.as_object_mut().and_then(|a| a.remove("uiSession"))
             } else {
                 None
             };
-            match tool.command {
-                "AppResolveCommand" => agent.apps.execute(&agent.workspaces, tool.command, args),
-                command
-                    if command.starts_with("Ui")
-                        && !matches!(command, "UiTypeTextCommand" | "UiPressKeyCommand")
-                        || command == "FileDialogSetPathCommand" =>
+            let capture_expiry = if tag.is_some() && args.get("autoScreenshot").is_none() {
+                None
+            } else {
+                capture_expiry
+            };
+            let target = tag
+                .as_ref()
+                .and_then(|_| args["windowHandle"].as_str())
+                .and_then(|h| desktop::handle(h).ok());
+            agent.sessions.around(tag, &owner, tool.name, target, || {
+                if desktop::feedback::supported(tool.command)
+                    && (capture_expiry.is_some() || args.get("autoScreenshot").is_some())
                 {
-                    uia::execute(tool.command, args)
+                    return desktop::feedback::execute(
+                        tool.command,
+                        args,
+                        &owner,
+                        &agent.capture,
+                        capture_expiry,
+                    );
                 }
-                _ if tool.access.desktop() => desktop::scoped(tool.command, args, legacy.as_ref()),
-                _ => agent.workspaces.execute(tool.command, args),
-            }
+                let legacy = if matches!(
+                    tool.command,
+                    "ScreenClickCommand"
+                        | "WindowClickCommand"
+                        | "ScreenMouseMoveCommand"
+                        | "ScreenScrollCommand"
+                        | "ScreenDragCommand"
+                        | "WindowDragCommand"
+                        | "UiPressKeyCommand"
+                        | "UiTypeTextCommand"
+                        | "UiClickCommand"
+                        | "UiSetValueCommand"
+                        | "FileDialogSetPathCommand"
+                ) {
+                    Some(desktop::holds::legacy(&owner, tool.command, &args)?)
+                } else {
+                    None
+                };
+                match tool.command {
+                    "AppResolveCommand" => {
+                        agent.apps.execute(&agent.workspaces, tool.command, args)
+                    }
+                    command
+                        if command.starts_with("Ui")
+                            && !matches!(command, "UiTypeTextCommand" | "UiPressKeyCommand")
+                            || command == "FileDialogSetPathCommand" =>
+                    {
+                        uia::execute(tool.command, args)
+                    }
+                    _ if tool.access.desktop() => {
+                        desktop::scoped(tool.command, args, legacy.as_ref())
+                    }
+                    _ => agent.workspaces.execute(tool.command, args),
+                }
+            })
         })
         .await
         .map_err(|_| ToolError::new("INTERNAL_ERROR", "Agent task stopped unexpectedly"))?
