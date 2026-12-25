@@ -246,10 +246,52 @@ pub(super) fn save_temporary(extension: &str, bytes: &[u8]) -> ToolResult<PathBu
         .tempfile()
         .map_err(ToolError::io)?;
     output.write_all(bytes).map_err(ToolError::io)?;
+    if std::env::var("AGENTBRIDGE_RETENTION").as_deref() == Ok("1") {
+        return lease_screenshot(output, std::time::Duration::from_secs(600));
+    }
     output
         .into_temp_path()
         .keep()
         .map_err(|error| ToolError::io(error.error))
+}
+
+// Only files created by save_temporary enter this queue. Never walk TEMP
+// or expire a destination explicitly selected by a caller.
+fn lease_screenshot(
+    output: tempfile::NamedTempFile,
+    ttl: std::time::Duration,
+) -> ToolResult<PathBuf> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+    let slot = SLOTS.try_acquire().map_err(|_| {
+        ToolError::new(
+            "TEMP_LIMIT",
+            "Too many temporary screenshots. Use a crop or explicit destination.",
+        )
+    })?;
+    let runtime = tokio::runtime::Handle::try_current()
+        .map_err(|_| ToolError::new("TEMP_UNAVAILABLE", "No cleanup worker"))?;
+    let path = output.path().to_owned();
+    let original = output.into_temp_path();
+    runtime.spawn(async move {
+        tokio::time::sleep(ttl).await;
+        drop(original);
+        drop(slot);
+    });
+    Ok(path)
+}
+
+#[tokio::test]
+async fn efficiency_temp_cleanup() {
+    let f = tempfile::NamedTempFile::new().unwrap();
+    let path = lease_screenshot(f, std::time::Duration::from_millis(30)).unwrap();
+    assert!(path.exists());
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while path.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await
+        }
+    })
+    .await
+    .unwrap();
 }
 
 fn validate_name(path: &Path) -> ToolResult<()> {

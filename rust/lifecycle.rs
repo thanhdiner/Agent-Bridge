@@ -106,6 +106,7 @@ pub struct BoundedLog {
     file: Option<File>,
     len: u64,
     limit: u64,
+    rotate_at: Option<std::time::Instant>,
 }
 
 impl BoundedLog {
@@ -122,6 +123,8 @@ impl BoundedLog {
             file: None,
             len: 0,
             limit,
+            rotate_at: (std::env::var("AGENTBRIDGE_RETENTION").as_deref()==Ok("1"))
+                .then(||std::time::Instant::now()+Duration::from_secs(86400)),
         };
         log.open_current()?;
         Ok(log)
@@ -159,7 +162,8 @@ impl BoundedLog {
             if self.file.is_none() {
                 self.open_current()?;
             }
-            if self.len >= self.limit {
+            if self.len >= self.limit || (self.len>0 && self.rotate_at.is_some_and(|end| std::time::Instant::now()>=end)) {
+                if self.rotate_at.is_some(){ self.rotate_at=Some(std::time::Instant::now()+Duration::from_secs(86400)); }
                 self.rotate()?;
             }
             let size = bytes.len().min((self.limit - self.len) as usize);
@@ -240,6 +244,16 @@ mod tests {
         assert!((Duration::from_secs(5)..=Duration::from_secs(10)).contains(&recovered));
     }
 
+    #[test]
+    fn efficiency_rotate_by_time(){
+        let d=tempfile::tempdir().unwrap();
+        let mut log=BoundedLog::with_limit(d.path().join("timer.log"),1024).unwrap();
+        log.append(b"old").unwrap();
+        log.rotate_at=Some(std::time::Instant::now());
+        log.append(b"new").unwrap();
+        assert_eq!(std::fs::read(&log.previous).unwrap(),b"old");
+        assert_eq!(std::fs::read(&log.path).unwrap(),b"new");
+    }
     #[test]
     fn continuous_output_and_legacy_files_are_bounded() {
         let directory = tempfile::tempdir().unwrap();
