@@ -95,9 +95,9 @@ fn find(window: HWND, select: Option<&[i32]>, guard: impl Fn() -> bool) -> ToolR
                     out.tabs.push(id)
                 }
             } else if select.is_none() && !e.CurrentIsOffscreen().map_err(failed)?.as_bool() {
-                if let Some(id) = runtime_id(&e) {
-                    out.popups.push(id)
-                }
+                let id = runtime_id(&e)
+                    .ok_or_else(|| ToolError::new("UI_CHANGED", "Cannot verify popup identity"))?;
+                out.popups.push(id);
             }
         }
     }
@@ -148,23 +148,25 @@ pub(crate) fn model_button(window: HWND) -> Option<(i32, i32)> {
 }
 #[cfg(test)]
 pub(crate) fn usage_visible(window: HWND) -> bool {
-    fn check(window: HWND) -> Option<bool> {
-        let _com = Com::enter().ok()?;
-        let a = automation().ok()?;
-        unsafe {
-            let root = a.ElementFromHandle(window).ok()?;
-            for label in ["View Usage", "View usage"] {
-                let name = a
-                    .CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from(label))
-                    .ok()?;
-                if let Ok(e) = root.FindFirst(TreeScope_Descendants, &name)
-                    && !e.CurrentIsOffscreen().ok()?.as_bool()
-                {
-                    return Some(true);
-                }
+    usage_point(window).is_some()
+}
+#[cfg(test)]
+pub(crate) fn usage_point(window: HWND) -> Option<(i32, i32)> {
+    let _com = Com::enter().ok()?;
+    let a = automation().ok()?;
+    unsafe {
+        let root = a.ElementFromHandle(window).ok()?;
+        for label in ["View Usage", "View usage"] {
+            let name = a
+                .CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from(label))
+                .ok()?;
+            if let Ok(e) = root.FindFirst(TreeScope_Descendants, &name)
+                && !e.CurrentIsOffscreen().ok()?.as_bool()
+            {
+                let r = e.CurrentBoundingRectangle().ok()?;
+                return Some(((r.left + r.right) / 2, (r.top + r.bottom) / 2));
             }
         }
-        Some(false)
     }
-    check(window) == Some(true)
+    None
 }

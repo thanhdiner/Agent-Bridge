@@ -818,7 +818,7 @@ pub static TOOLS: &[Tool] = &[
         "session_end",
         "DesktopSessionEndCommand",
         DesktopWrite,
-        "End uiSession. full=guarded reverse UI cleanup, none=keep, partial=only parts. Check drift and skipped. No content undo.",
+        "End uiSession. full=guarded reverse UI cleanup, none=keep, partial=only parts. Check snapshotMatched, popupRounds, drift/skipped/unverified. No content undo.",
         "uiSession:s restore:s? parts:strings?"
     ),
     tool!(

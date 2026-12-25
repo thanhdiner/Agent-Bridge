@@ -128,6 +128,19 @@ impl View {
         self.menu == o.menu
             && self.ui.as_ref().map(|u| &u.popups) == o.ui.as_ref().map(|u| &u.popups)
     }
+    // A close can remove several layers, but must not introduce any new
+    // identifiers or remove a popup which preceded the tracked action.
+    fn contains_popups(&self, base: &Self) -> bool {
+        matches!((self.menu, base.menu), (Some(a), Some(b)) if b == 0 || a == b)
+            && self
+                .ui
+                .as_ref()
+                .zip(base.ui.as_ref())
+                .is_some_and(|(now, old)| old.popups.iter().all(|id| now.popups.contains(id)))
+    }
+    fn popup_count(&self) -> Option<usize> {
+        Some(self.ui.as_ref()?.popups.len())
+    }
     fn same_tabs(&self, o: &Self) -> bool {
         self.ui.as_ref().map(|u| &u.tabs) == o.ui.as_ref().map(|u| &u.tabs)
     }
@@ -314,7 +327,17 @@ impl Sessions {
         } else {
             150
         }));
-        let new = View::read(target);
+        let mut new = View::read(target);
+        // An already visible menu can open a delayed hover submenu.
+        if name == "mouse_move"
+            && old.popup_count().is_some_and(|n| n > 0)
+            && new.same_popups(&old)
+            && settled == position()
+            && quiet()
+        {
+            thread::sleep(Duration::from_millis(300));
+            new = View::read(target);
+        }
         if let Some(after) = position() {
             if settled.is_some_and(|p| p.input != after.input || p.point != after.point)
                 || (after.win != target && after.win != before.win)
@@ -332,6 +355,75 @@ impl Sessions {
             j.interrupted = true
         }
         result
+    }
+}
+const MAX_POPUP_ROUNDS: usize = 8;
+
+fn close_popups(
+    s: &Step,
+    base: &View,
+    expected: &mut Position,
+    checks: &mut Vec<Value>,
+) -> Result<(), &'static str> {
+    if !s.target.valid() {
+        return Err("windowGone");
+    }
+    let mut now = View::read(s.target);
+    let mut stalled = false;
+    while !now.same_popups(base) {
+        if checks.len() >= MAX_POPUP_ROUNDS {
+            return Err("popupRoundLimit");
+        }
+        if !now.can_dismiss(base, &s.new) {
+            return Err("popupStateChanged");
+        }
+        if expected.win != s.target || !escape(s.target, *expected) {
+            return Err("escapeBlocked");
+        }
+        let sent = position();
+        if let Some(p) = sent {
+            expected.input = p.input;
+        }
+        let previous = now;
+        let start = Instant::now();
+        loop {
+            thread::sleep(Duration::from_millis(80));
+            now = View::read(s.target);
+            if sent != Some(*expected)
+                || position() != Some(*expected)
+                || !quiet()
+                || !now.same_popups(&previous)
+                || start.elapsed() >= Duration::from_millis(360)
+            {
+                break;
+            }
+        }
+        checks.push(json!({"windowHandle":hex(s.target.hwnd()),"before":previous.popup_count(),"after":now.popup_count(),
+            "nativeMenu":now.menu.map(|m|m!=0),"matchedBaseline":now.same_popups(base)}));
+        if sent != Some(*expected) || position() != Some(*expected) || !quiet() || !s.target.valid()
+        {
+            return Err("desktopChangedOrBusy");
+        }
+        if !previous.contains_popups(&now) {
+            return Err("popupStateChanged");
+        }
+        // Native menus and some Electron flyouts share an identity with
+        // their parent. Allow one retry while that owned parent is visible.
+        let unchanged = now.same_popups(&previous);
+        if unchanged && stalled {
+            return Err("popupNoProgress");
+        }
+        stalled = unchanged;
+    }
+    Ok(())
+}
+impl View {
+    fn can_dismiss(&self, base: &View, recorded: &View) -> bool {
+        self.caption == recorded.caption
+            && self.same_tabs(recorded)
+            && self.contains_popups(base)
+            && recorded.contains_popups(self)
+            && base.popup_change(self)
     }
 }
 impl Journal {
@@ -356,7 +448,9 @@ impl Journal {
         let mut unverified = vec![];
         let reservation = holds::reserve_escape().ok();
         let mut expected = self.steps.last().map(|s| s.after).unwrap_or(self.initial);
-        for s in self.steps.iter().rev() {
+        let mut checks = vec![];
+        let mut popup_boundary = count;
+        for (idx, s) in self.steps.iter().enumerate().rev() {
             if reservation.is_none()
                 || self.interrupted
                 || !quiet()
@@ -366,18 +460,31 @@ impl Journal {
                 skipped.push("desktopChangedOrBusy");
                 break;
             }
-            if parts.contains(&"popups") && s.old.popup_change(&s.new) {
-                let now = View::read(s.target);
-                if !now.same_popups(&s.old) {
-                    if s.target == expected.win && now == s.new && escape(s.target, expected) {
-                        restored.push("popups");
-                        thread::sleep(Duration::from_millis(160));
-                        if let Some(p) = position() {
-                            expected.input = p.input
-                        }
-                    } else {
-                        skipped.push("popups")
+            if idx < popup_boundary && parts.contains(&"popups") && s.old.popup_change(&s.new) {
+                // Merge adjacent, observed opens on the same window. Dismiss the stack
+                // before rewinding the pointer, which could trigger another hover.
+                let mut first = idx;
+                while first > 0 {
+                    let prev = &self.steps[first - 1];
+                    if prev.target != s.target
+                        || prev.new != self.steps[first].old
+                        || !prev.old.popup_change(&prev.new)
+                        || !prev.new.contains_popups(&prev.old)
+                        || !prev.new.same_tabs(&prev.old)
+                        || prev.old.caption != prev.new.caption
+                    {
+                        break;
                     }
+                    first -= 1;
+                }
+                popup_boundary = first;
+                if let Err(reason) =
+                    close_popups(s, &self.steps[first].old, &mut expected, &mut checks)
+                {
+                    skipped.push("popups");
+                    skipped.push(reason);
+                    // Do not resume sending ESC from an earlier step after a guard failure.
+                    popup_boundary = 0;
                 }
             }
             if parts.contains(&"tabs") && !s.old.same_tabs(&s.new) {
@@ -438,13 +545,10 @@ impl Journal {
                 }
             }
         }
-        let current = position();
-        if current.map(|p| p.win) != Some(self.initial.win) {
-            drift.push("focus")
+        if !checks.is_empty() {
+            thread::sleep(Duration::from_millis(180));
         }
-        if current.map(|p| p.point) != Some(self.initial.point) {
-            drift.push("cursor")
-        }
+        let mut popup_drift = vec![];
         let mut seen = vec![];
         for (w, base) in std::iter::once((self.initial.win, &self.view))
             .chain(self.steps.iter().map(|s| (s.target, &s.old)))
@@ -465,6 +569,8 @@ impl Journal {
                 unverified.push("uia")
             }
             if !now.same_popups(base) {
+                popup_drift.push(json!({"window":w.info(),"expected":base.popup_count(),"actual":now.popup_count(),
+                    "expectedNative":base.menu.map(|m|m!=0),"actualNative":now.menu.map(|m|m!=0)}));
                 drift.push("popups")
             }
             if !now.same_tabs(base) {
@@ -474,11 +580,30 @@ impl Journal {
                 drift.push("titleOrConversation")
             }
         }
+        let current = position();
+        if current.map(|p| p.win) != Some(self.initial.win) {
+            drift.push("focus")
+        }
+        if current.map(|p| p.point) != Some(self.initial.point) {
+            drift.push("cursor")
+        }
+        if !checks.is_empty()
+            && !drift.contains(&"popups")
+            && !drift.contains(&"windowGone")
+            && unverified.is_empty()
+            && !skipped.contains(&"popups")
+        {
+            restored.push("popups");
+        }
         for v in [&mut drift, &mut skipped, &mut unverified] {
             v.sort();
             v.dedup();
         }
-        json!({"steps":count,"restored":restored,"skipped":skipped,"drift":drift,"unverified":unverified,"kept":false})
+        restored.dedup();
+        let verified = drift.is_empty() && unverified.is_empty() && skipped.is_empty();
+        json!({"steps":count,"restored":restored,"skipped":skipped,"drift":drift,"unverified":unverified,"kept":false,
+            "snapshotMatched":verified,"popupRounds":checks.len(),"popupChecks":checks,"popupDrift":popup_drift,
+            "focusMatched":current.is_some_and(|p|p.win==self.initial.win),"cursorMatched":current.is_some_and(|p|p.point==self.initial.point)})
     }
 }
 fn escape(win: Window, p: Position) -> bool {
@@ -506,6 +631,35 @@ mod tests {
         let t = TOOLS.iter().find(|t| t.name == name).unwrap();
         t.validate_local(args.as_object().unwrap())?;
         agent.execute(t, args).await
+    }
+    #[test]
+    fn only_dismiss_recorded_layers_above_base() {
+        fn view(ids: &[i32]) -> View {
+            View {
+                menu: Some(0),
+                caption: String::new(),
+                ui: Some(Meta {
+                    popups: ids.iter().map(|x| vec![*x]).collect(),
+                    tabs: vec![],
+                }),
+            }
+        }
+        let base = view(&[1]);
+        let opened = view(&[1, 2, 3]);
+        assert!(opened.can_dismiss(&base, &opened));
+        assert!(view(&[1, 2]).can_dismiss(&base, &opened));
+        assert!(!base.can_dismiss(&base, &opened));
+        assert!(!view(&[2]).can_dismiss(&base, &opened));
+        assert!(!view(&[1, 4]).can_dismiss(&base, &opened));
+        let mut changed = opened.clone();
+        changed.caption = "different".into();
+        assert!(!changed.can_dismiss(&base, &opened));
+        changed = opened.clone();
+        changed.ui = None;
+        assert!(!changed.can_dismiss(&base, &opened));
+        changed = opened.clone();
+        changed.menu = Some(1);
+        assert!(!changed.can_dismiss(&base, &opened));
     }
     #[test]
     fn modes_and_limits() {
@@ -568,7 +722,24 @@ mod tests {
     async fn antigravity_menu_timeout() {
         run_menu("timeout").await
     }
+    #[tokio::test]
+    #[ignore = "Direct Windows test, idle Antigravity HWND and PID required"]
+    async fn antigravity_menu_usage_full() {
+        run_menu("usage").await
+    }
+    #[tokio::test]
+    #[ignore = "Direct Windows guard test on idle Antigravity"]
+    async fn antigravity_menu_interrupted_drift() {
+        run_menu("interrupted").await
+    }
     async fn run_menu(mode: &str) {
+        let nested = matches!(mode, "usage" | "timeout");
+        let interrupted = mode == "interrupted";
+        let mode = if mode == "usage" || interrupted {
+            "full"
+        } else {
+            mode
+        };
         let hwnd = std::env::var("AB_TEST_AGY_HWND").unwrap();
         let pid = std::env::var("AB_TEST_AGY_PID")
             .unwrap()
@@ -580,13 +751,13 @@ mod tests {
         let begin = call(
             &agent,
             "session_begin",
-            json!({"maxSteps":3,"timeoutMs":if mode=="timeout"{9000}else{45000}}),
+            json!({"maxSteps":if nested {4} else {3},"timeoutMs":if mode=="timeout"{9000}else{45000}}),
         )
         .await
         .unwrap();
         let id = &begin["uiSession"];
         let initial = agent.sessions.lock().as_ref().unwrap().initial;
-        let guard = Cleanup(initial, win);
+        let mut guard = Cleanup(initial, win, false);
         assert!(call(&agent, "session_begin", json!({})).await.is_err());
         assert!(
             agent
@@ -611,6 +782,7 @@ mod tests {
             before.ui.as_ref().is_some_and(|m| m.popups.is_empty()),
             "Pre-existing menu or no UIA"
         );
+        guard.2 = true;
         let (x, y) = uia::session::model_button(win.hwnd()).expect("No visible model button");
         let action = json!({"uiSession":id,"expectedForegroundWindowHandle":hwnd,"expectedProcessId":pid,"x":x,"y":y,"autoScreenshot":"off"});
         call(&agent, "mouse_move", action.clone()).await.unwrap();
@@ -627,6 +799,21 @@ mod tests {
             uia::session::usage_visible(win.hwnd()),
             "Missing View Usage"
         );
+        if nested {
+            let (ux, uy) = uia::session::usage_point(win.hwnd()).unwrap();
+            call(&agent,"mouse_move",json!({"uiSession":id,"expectedForegroundWindowHandle":hwnd,"expectedProcessId":pid,"x":ux,"y":uy,"autoScreenshot":"off"})).await.unwrap();
+            thread::sleep(Duration::from_millis(400));
+            let hovered = View::read(win);
+            eprintln!(
+                "UIA before={:?} Model={:?} View Usage hover={:?}",
+                before.popup_count(),
+                open.popup_count(),
+                hovered.popup_count()
+            );
+            assert_eq!(open.popup_count(), Some(1));
+            assert_eq!(hovered.popup_count(), Some(2));
+            assert!(open.popup_change(&hovered), "Quota submenu not observed");
+        }
         assert!(
             agent
                 .sessions
@@ -651,8 +838,30 @@ mod tests {
             if mode == "partial" {
                 end["parts"] = json!(["popups"]);
             }
+            if interrupted {
+                // Simulate the journal guard detecting input from another user.
+                agent.sessions.lock().as_mut().unwrap().interrupted = true;
+            }
             let r = call(&agent, "session_end", end).await.unwrap();
             eprintln!("restore result {r}");
+            if interrupted {
+                assert_eq!(r["snapshotMatched"], false);
+                assert_eq!(r["popupRounds"], 0);
+                assert_eq!(r["popupDrift"][0]["actual"], 1);
+                assert_eq!(r["restored"], json!([]));
+                assert!(r["drift"].as_array().unwrap().contains(&json!("popups")));
+                assert!(uia::session::usage_visible(win.hwnd()));
+                drop(guard);
+                return;
+            }
+            if nested {
+                assert_eq!(r["popupRounds"], 2);
+                for (i, (before, after)) in [(2, 1), (1, 0)].into_iter().enumerate() {
+                    assert_eq!(r["popupChecks"][i]["before"], before);
+                    assert_eq!(r["popupChecks"][i]["after"], after);
+                }
+                assert_eq!(r["snapshotMatched"], true);
+            }
             assert_eq!(r["skipped"], json!([]));
             assert_eq!(r["kept"], mode == "none");
             if mode == "full" {
@@ -665,6 +874,16 @@ mod tests {
             );
         }
         let after = View::read(win);
+        if nested {
+            eprintln!(
+                "Independent final UIA popup count={:?} View Usage visible={} foreground matched={} cursor matched={}",
+                after.popup_count(),
+                uia::session::usage_visible(win.hwnd()),
+                Window::active() == Some(initial.win),
+                position().unwrap().point == initial.point
+            );
+            assert_eq!(after.popup_count(), Some(0));
+        }
         if mode == "none" {
             assert!(open.same_popups(&after));
             assert!(uia::session::usage_visible(win.hwnd()));
@@ -681,16 +900,20 @@ mod tests {
         }
         drop(guard);
     }
-    struct Cleanup(Position, Window);
+    struct Cleanup(Position, Window, bool);
     impl Drop for Cleanup {
         fn drop(&mut self) {
             if Window::active() != Some(self.1) {
                 return;
             }
-            if uia::session::usage_visible(self.1.hwnd())
-                && let Some(p) = position()
-            {
-                escape(self.1, p);
+            for _ in 0..2 {
+                if !self.2 || !uia::session::usage_visible(self.1.hwnd()) {
+                    break;
+                }
+                let Some(p) = position() else { break };
+                if !escape(self.1, p) {
+                    break;
+                }
                 thread::sleep(Duration::from_millis(200));
             }
             if self.0.win.valid() && self.1.valid() && Window::active() == Some(self.1) && quiet() {
